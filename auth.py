@@ -10,10 +10,10 @@ WORKSPACES_DIR = "workspaces"
 MASTER_RECOVERY_KEY = "TECHNKA2026"
 
 DEFAULT_ADMIN_ACCOUNTS = {
-    "adminaditya@123": ("Admin@123", "Aditya"),
-    "adminravi@123": ("Admin@123", "Ravi"),
-    "adminmanish@123": ("Admin@123", "Manish"),
-    "adminops@123": ("Admin@123", "Admin 4"),
+    "adminaditya@123": ("Aditya#Adm901", "Aditya"),
+    "adminravi@123": ("Ravi#Adm402", "Ravi"),
+    "adminmanish@123": ("Manish#Adm703", "Manish"),
+    "adminops@123": ("Ops#Adm804", "Admin 4"),
 }
 
 
@@ -36,17 +36,45 @@ def _workspace_key(username: str) -> str:
 def _seed_default_admins(users: dict) -> dict:
     updated = dict(users)
     changed = False
-    for admin_id, (default_pwd, emp_label) in DEFAULT_ADMIN_ACCOUNTS.items():
-        if admin_id not in updated:
+
+    # Ensure no two default admins ever share the same hash
+    seen_hashes = set()
+    for existing_id, existing_info in updated.items():
+        if isinstance(existing_info, dict) and existing_id not in DEFAULT_ADMIN_ACCOUNTS:
+            h = existing_info.get("password_hash")
+            if h:
+                seen_hashes.add(h)
+
+    for admin_id, (unique_pwd, emp_label) in DEFAULT_ADMIN_ACCOUNTS.items():
+        existing = updated.get(admin_id)
+        if not isinstance(existing, dict):
             salt = os.urandom(8).hex()
+            pwd_hash = _hash_password(unique_pwd, salt)
             updated[admin_id] = {
                 "salt": salt,
-                "password_hash": _hash_password(default_pwd, salt),
+                "password_hash": pwd_hash,
                 "role": "admin",
                 "employee_name": emp_label,
             }
+            seen_hashes.add(pwd_hash)
             os.makedirs(get_user_workspace(admin_id), exist_ok=True)
             changed = True
+        else:
+            current_hash = existing.get("password_hash")
+            if not current_hash or current_hash in seen_hashes:
+                salt = os.urandom(8).hex()
+                pwd_hash = _hash_password(unique_pwd, salt)
+                existing["salt"] = salt
+                existing["password_hash"] = pwd_hash
+                existing["role"] = "admin"
+                if not existing.get("employee_name"):
+                    existing["employee_name"] = emp_label
+                updated[admin_id] = existing
+                seen_hashes.add(pwd_hash)
+                changed = True
+            else:
+                seen_hashes.add(current_hash)
+
     if changed:
         _write_user_files(updated)
     return updated
