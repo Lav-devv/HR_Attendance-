@@ -3,6 +3,7 @@ import re
 import json
 import base64
 import zipfile
+import tempfile
 import importlib
 import inspect
 import calendar
@@ -30,6 +31,10 @@ SHARED_DATA_DIR = os.path.join("workspaces", "_shared_attendance")
 SHARED_ZIP_FILENAME = "latest_attendance.zip"
 REPO_SHARED_ZIP_PATH = "shared_data/latest_attendance.zip"
 
+MAX_ZIP_MB = 50
+MAX_DOC_MB = 15
+MAX_REQUEST_ROWS = 100
+
 st.set_page_config(
     page_title="TechNaka Attendance Analyzer",
     page_icon=LOGO_PATH if os.path.exists(LOGO_PATH) else "📊",
@@ -39,6 +44,23 @@ st.set_page_config(
 
 if os.path.exists(LOGO_PATH):
     st.logo(LOGO_PATH, size="large")
+
+
+def _atomic_write_json(path: str, payload) -> None:
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=folder or ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
+            json.dump(payload, tmp_f, indent=2)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def _load_json_dict(path: str) -> dict:
@@ -54,9 +76,7 @@ def _load_json_dict(path: str) -> dict:
 
 
 def _save_json_dict(path: str, data: dict) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    _atomic_write_json(path, data)
 
 
 def _load_json_list(path: str) -> list:
@@ -72,9 +92,7 @@ def _load_json_list(path: str) -> list:
 
 
 def _save_json_list(path: str, data: list) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    _atomic_write_json(path, data)
 
 
 def _safe_filename(name: str) -> str:
@@ -188,7 +206,6 @@ def _resolve_active_zip(primary_workspace_zip: str, shared_zip_path: str) -> str
             dst.write(src.read())
         return shared_zip_path
 
-    # Check any admin workspace if a ZIP was uploaded there
     for adm in auth.list_admin_usernames():
         adm_zip = os.path.join(auth.get_user_workspace(adm), SHARED_ZIP_FILENAME)
         if os.path.exists(adm_zip):
@@ -201,6 +218,54 @@ def _resolve_active_zip(primary_workspace_zip: str, shared_zip_path: str) -> str
         return shared_zip_path
 
     return None
+
+
+@st.cache_data(show_spinner=False)
+def _load_parsed_attendance_cached(
+    zip_path: str,
+    zip_mtime: float,
+    zip_size: int,
+    emp_mtime: float,
+    workspace_dir: str,
+):
+    with zipfile.ZipFile(zip_path, "r") as z:
+        all_files = [
+            name
+            for name in z.namelist()
+            if not name.startswith("__MACOSX/") and not name.endswith("/")
+        ]
+        txt_filenames = [name for name in all_files if name.lower().endswith(".txt")]
+        if not txt_filenames:
+            return pd.DataFrame(), f"No .txt chat file found inside ZIP. Files detected: {all_files}"
+
+        target_txt = next((n for n in txt_filenames if "_chat.txt" in n.lower()), txt_filenames[0])
+        with z.open(target_txt) as f:
+            raw_bytes = f.read()
+
+    chat_df = parse_chat(raw_bytes)
+    if chat_df.empty:
+        return pd.DataFrame(), "Chat file opened, but no valid messages matched the date/time format."
+
+    sig = inspect.signature(rules.apply_attendance_rules)
+    if "workspace_dir" in sig.parameters:
+        df = rules.apply_attendance_rules(chat_df, workspace_dir=workspace_dir)
+    else:
+        df = rules.apply_attendance_rules(chat_df)
+    return df, ""
+
+
+def _filter_request_rows(rows: list[dict], status_filter: str, employee_query: str) -> list[dict]:
+    filtered = rows
+    if status_filter and status_filter != "All":
+        filtered = [r for r in filtered if str(r.get("status", "")).lower() == status_filter.lower()]
+    q = (employee_query or "").strip().lower()
+    if q:
+        filtered = [
+            r
+            for r in filtered
+            if q in str(r.get("employee", "")).lower() or q in str(r.get("submitted_by", "")).lower()
+        ]
+    return filtered[-MAX_REQUEST_ROWS:]
 
 
 st.markdown(
@@ -444,17 +509,21 @@ else:
             st.markdown("### Upload Attendance (.zip)")
             zip_file_input = st.file_uploader("Upload Attendance (.zip)", type=["zip"], key="att_zip", label_visibility="collapsed")
             if zip_file_input is not None:
-                zip_bytes = zip_file_input.getbuffer().tobytes()
-                with open(uploaded_zip_path, "wb") as f:
-                    f.write(zip_bytes)
-                with open(user_zip_path, "wb") as uf:
-                    uf.write(zip_bytes)
-                synced_ok, sync_msg = _sync_zip_to_github(zip_bytes, current_user)
-                if synced_ok:
-                    st.success(sync_msg)
+                if zip_file_input.size > MAX_ZIP_MB * 1024 * 1024:
+                    st.error(f"ZIP file exceeds {MAX_ZIP_MB} MB limit.")
+                    uploaded_zip = _resolve_active_zip(user_zip_path, uploaded_zip_path)
                 else:
-                    st.info(sync_msg)
-                uploaded_zip = uploaded_zip_path
+                    zip_bytes = zip_file_input.getbuffer().tobytes()
+                    with open(uploaded_zip_path, "wb") as f:
+                        f.write(zip_bytes)
+                    with open(user_zip_path, "wb") as uf:
+                        uf.write(zip_bytes)
+                    synced_ok, sync_msg = _sync_zip_to_github(zip_bytes, current_user)
+                    if synced_ok:
+                        st.success(sync_msg)
+                    else:
+                        st.info(sync_msg)
+                    uploaded_zip = uploaded_zip_path
             else:
                 uploaded_zip = _resolve_active_zip(user_zip_path, uploaded_zip_path)
 
@@ -533,48 +602,39 @@ else:
 
     if uploaded_zip is not None and os.path.exists(uploaded_zip):
         try:
-            with zipfile.ZipFile(uploaded_zip, "r") as z:
-                all_files = [
-                    name
-                    for name in z.namelist()
-                    if not name.startswith("__MACOSX/") and not name.endswith("/")
-                ]
-                txt_filenames = [name for name in all_files if name.lower().endswith(".txt")]
-
-                if not txt_filenames:
-                    st.error(f"No .txt chat file found inside ZIP. Files detected: {all_files}")
+            zip_stat = os.stat(uploaded_zip)
+            emp_mtime = os.path.getmtime(private_emp_path) if os.path.exists(private_emp_path) else 0.0
+            raw_att_df, parse_err = _load_parsed_attendance_cached(
+                uploaded_zip,
+                zip_stat.st_mtime,
+                zip_stat.st_size,
+                emp_mtime,
+                data_workspace,
+            )
+            if parse_err:
+                if parse_err.startswith("No .txt"):
+                    st.error(parse_err)
                 else:
-                    target_txt = next((n for n in txt_filenames if "_chat.txt" in n.lower()), txt_filenames[0])
-                    with z.open(target_txt) as f:
-                        raw_bytes = f.read()
+                    st.warning(parse_err)
+            elif not raw_att_df.empty:
+                attendance_df = raw_att_df.copy()
+                open_req_keys = {
+                    f"{r.get('date')}|{str(r.get('employee')).strip()}"
+                    for r in attendance_requests
+                    if r.get("status") == "Pending"
+                }
 
-                    chat_df = parse_chat(raw_bytes)
-                    if not chat_df.empty:
-                        sig = inspect.signature(rules.apply_attendance_rules)
-                        if "workspace_dir" in sig.parameters:
-                            attendance_df = rules.apply_attendance_rules(chat_df, workspace_dir=data_workspace)
-                        else:
-                            attendance_df = rules.apply_attendance_rules(chat_df)
+                def _apply_status_and_reviewer(row):
+                    key = f"{row['Date']}|{str(row['Employee']).strip()}"
+                    entry = reviewed_map.get(key)
+                    if entry:
+                        reviewer = entry.get("reviewed_by", "Admin") if isinstance(entry, dict) else "Admin"
+                        return pd.Series(["Reviewed", reviewer])
+                    if key in open_req_keys:
+                        return pd.Series(["Pending review", ""])
+                    return pd.Series([row["Status"], ""])
 
-                        open_req_keys = {
-                            f"{r.get('date')}|{str(r.get('employee')).strip()}"
-                            for r in attendance_requests
-                            if r.get("status") == "Pending"
-                        }
-
-                        def _apply_status_and_reviewer(row):
-                            key = f"{row['Date']}|{str(row['Employee']).strip()}"
-                            entry = reviewed_map.get(key)
-                            if entry:
-                                reviewer = entry.get("reviewed_by", "Admin") if isinstance(entry, dict) else "Admin"
-                                return pd.Series(["Reviewed", reviewer])
-                            if key in open_req_keys:
-                                return pd.Series(["Pending review", ""])
-                            return pd.Series([row["Status"], ""])
-
-                        attendance_df[["Status", "Reviewed By"]] = attendance_df.apply(_apply_status_and_reviewer, axis=1)
-                    else:
-                        st.warning("Chat file opened, but no valid messages matched the date/time format.")
+                attendance_df[["Status", "Reviewed By"]] = attendance_df.apply(_apply_status_and_reviewer, axis=1)
         except Exception as e:
             st.error(f"Error reading ZIP file: {e}")
 
@@ -811,11 +871,18 @@ else:
                             st.rerun()
 
             st.markdown("#### Submitted Attendance Review Requests")
-            visible_att_reqs = (
+            base_att_reqs = (
                 attendance_requests
                 if is_admin
                 else [r for r in attendance_requests if r.get("submitted_by") == current_user]
             )
+            f_col1, f_col2 = st.columns(2)
+            with f_col1:
+                att_status_filter = st.selectbox("Filter by Status", ["All", "Pending", "Reviewed", "Rejected"], key="att_status_f")
+            with f_col2:
+                att_emp_filter = st.text_input("Filter by Employee / User", key="att_emp_f")
+
+            visible_att_reqs = _filter_request_rows(base_att_reqs, att_status_filter, att_emp_filter)
             if visible_att_reqs:
                 att_req_df = pd.DataFrame(visible_att_reqs)
                 att_req_df.index = att_req_df.index + 1
@@ -856,7 +923,7 @@ else:
                                 _save_json_list(att_req_path, attendance_requests)
                                 st.rerun()
             else:
-                st.info("No attendance review requests yet.")
+                st.info("No matching attendance review requests.")
 
         with req_tab_leave:
             if not is_admin:
@@ -877,7 +944,7 @@ else:
 
                     leave_reason = st.text_area("Reason for Leave / Half Day", height=80, key="leave_reason_txt")
                     uploaded_doc = st.file_uploader(
-                        "Attach Supporting Document (PDF, PNG, JPG, JPEG, DOCX)",
+                        f"Attach Supporting Document (PDF, PNG, JPG, JPEG, DOCX — Max {MAX_DOC_MB} MB)",
                         type=["pdf", "png", "jpg", "jpeg", "docx"],
                         key="leave_doc_uploader",
                     )
@@ -889,6 +956,8 @@ else:
                         clean_reason = (leave_reason or "").strip()
                         if not clean_emp or not clean_reason:
                             st.error("Please provide your Employee Name and reason for leave.")
+                        elif uploaded_doc is not None and uploaded_doc.size > MAX_DOC_MB * 1024 * 1024:
+                            st.error(f"Supporting document exceeds {MAX_DOC_MB} MB limit.")
                         else:
                             saved_doc_name = ""
                             if uploaded_doc is not None:
@@ -918,11 +987,18 @@ else:
                             st.rerun()
 
             st.markdown("#### Submitted Leave Requests")
-            visible_leave_reqs = (
+            base_leave_reqs = (
                 leave_requests
                 if is_admin
                 else [r for r in leave_requests if r.get("submitted_by") == current_user]
             )
+            lf_col1, lf_col2 = st.columns(2)
+            with lf_col1:
+                lv_status_filter = st.selectbox("Filter by Status", ["All", "Pending", "Approved", "Rejected"], key="lv_status_f")
+            with lf_col2:
+                lv_emp_filter = st.text_input("Filter by Employee / User", key="lv_emp_f")
+
+            visible_leave_reqs = _filter_request_rows(base_leave_reqs, lv_status_filter, lv_emp_filter)
             if visible_leave_reqs:
                 lv_df = pd.DataFrame(visible_leave_reqs)
                 lv_df.index = lv_df.index + 1
@@ -976,7 +1052,7 @@ else:
                                 _save_json_list(leave_req_path, leave_requests)
                                 st.rerun()
             else:
-                st.info("No leave requests submitted yet.")
+                st.info("No matching leave requests.")
 
     st.markdown("<br>", unsafe_allow_html=True)
 
