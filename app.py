@@ -1,11 +1,14 @@
 import os
 import re
 import json
+import base64
 import zipfile
 import importlib
 import inspect
 import calendar
 from datetime import date, datetime, timedelta
+import urllib.request
+import urllib.error
 import pandas as pd
 import streamlit as st
 import rules
@@ -23,6 +26,9 @@ REVIEWED_FILE = "reviewed_overrides.json"
 ATTENDANCE_REQUESTS_FILE = "attendance_requests.json"
 LEAVE_REQUESTS_FILE = "leave_requests.json"
 LEAVE_DOCS_DIR = "leave_docs"
+SHARED_DATA_DIR = os.path.join("workspaces", "_shared_attendance")
+SHARED_ZIP_FILENAME = "latest_attendance.zip"
+REPO_SHARED_ZIP_PATH = "shared_data/latest_attendance.zip"
 
 st.set_page_config(
     page_title="TechNaka Attendance Analyzer",
@@ -84,6 +90,117 @@ def _expand_date_range(start_d: date, end_d: date) -> list[str]:
         days.append(cur.isoformat())
         cur += timedelta(days=1)
     return days
+
+
+def _get_secret_or_env(key: str) -> str:
+    try:
+        if key in st.secrets:
+            val = str(st.secrets[key]).strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    return os.environ.get(key, "").strip()
+
+
+def _sync_zip_to_github(zip_bytes: bytes, uploaded_by: str) -> tuple[bool, str]:
+    token = _get_secret_or_env("GITHUB_TOKEN")
+    repo = _get_secret_or_env("GITHUB_REPO")
+    branch = _get_secret_or_env("GITHUB_BRANCH") or "main"
+    if not token or not repo:
+        return False, "Saved locally in workspace (configure GITHUB_TOKEN & GITHUB_REPO in Secrets for reboot persistence)."
+
+    api_url = f"https://api.github.com/repos/{repo}/contents/{REPO_SHARED_ZIP_PATH}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "TechNaka-Attendance-Analyzer",
+    }
+
+    existing_sha = None
+    get_req = urllib.request.Request(f"{api_url}?ref={branch}", headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(get_req, timeout=15) as resp:
+            meta = json.loads(resp.read().decode("utf-8"))
+            existing_sha = meta.get("sha")
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            return False, f"GitHub lookup error ({e.code})"
+    except Exception as e:
+        return False, f"GitHub sync failed: {e}"
+
+    payload = {
+        "message": f"Update attendance ZIP by {uploaded_by}",
+        "content": base64.b64encode(zip_bytes).decode("ascii"),
+        "branch": branch,
+    }
+    if existing_sha:
+        payload["sha"] = existing_sha
+
+    put_req = urllib.request.Request(
+        api_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={**headers, "Content-Type": "application/json"},
+        method="PUT",
+    )
+    try:
+        with urllib.request.urlopen(put_req, timeout=20):
+            return True, "Synced to GitHub & shared workspace."
+    except Exception as e:
+        return False, f"GitHub upload failed: {e}"
+
+
+def _restore_zip_from_github(dest_path: str) -> bool:
+    token = _get_secret_or_env("GITHUB_TOKEN")
+    repo = _get_secret_or_env("GITHUB_REPO")
+    branch = _get_secret_or_env("GITHUB_BRANCH") or "main"
+    if not token or not repo:
+        return False
+
+    api_url = f"https://api.github.com/repos/{repo}/contents/{REPO_SHARED_ZIP_PATH}?ref={branch}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "TechNaka-Attendance-Analyzer",
+    }
+    try:
+        req = urllib.request.Request(api_url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            meta = json.loads(resp.read().decode("utf-8"))
+            encoded = meta.get("content", "")
+            if encoded:
+                raw = base64.b64decode(encoded)
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                with open(dest_path, "wb") as out:
+                    out.write(raw)
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _resolve_active_zip(primary_workspace_zip: str, shared_zip_path: str) -> str | None:
+    if os.path.exists(shared_zip_path):
+        return shared_zip_path
+    if os.path.exists(primary_workspace_zip):
+        os.makedirs(os.path.dirname(shared_zip_path), exist_ok=True)
+        with open(primary_workspace_zip, "rb") as src, open(shared_zip_path, "wb") as dst:
+            dst.write(src.read())
+        return shared_zip_path
+
+    # Check any admin workspace if a ZIP was uploaded there
+    for adm in auth.list_admin_usernames():
+        adm_zip = os.path.join(auth.get_user_workspace(adm), SHARED_ZIP_FILENAME)
+        if os.path.exists(adm_zip):
+            os.makedirs(os.path.dirname(shared_zip_path), exist_ok=True)
+            with open(adm_zip, "rb") as src, open(shared_zip_path, "wb") as dst:
+                dst.write(src.read())
+            return shared_zip_path
+
+    if _restore_zip_from_github(shared_zip_path):
+        return shared_zip_path
+
+    return None
 
 
 st.markdown(
@@ -285,12 +402,13 @@ else:
     current_role = st.session_state.role
     is_admin = current_role == "admin"
 
-    admin_list = auth.list_admin_usernames()
-    primary_admin = admin_list[0] if admin_list else current_user
-    data_workspace = auth.get_user_workspace(current_user if is_admin else primary_admin)
+    os.makedirs(SHARED_DATA_DIR, exist_ok=True)
+    data_workspace = SHARED_DATA_DIR
+    user_workspace = auth.get_user_workspace(current_user)
 
     private_emp_path = os.path.join(data_workspace, "employees.csv")
-    uploaded_zip_path = os.path.join(data_workspace, "latest_attendance.zip")
+    uploaded_zip_path = os.path.join(data_workspace, SHARED_ZIP_FILENAME)
+    user_zip_path = os.path.join(user_workspace, SHARED_ZIP_FILENAME)
     reviewed_path = os.path.join(data_workspace, REVIEWED_FILE)
     att_req_path = os.path.join(data_workspace, ATTENDANCE_REQUESTS_FILE)
     leave_req_path = os.path.join(data_workspace, LEAVE_REQUESTS_FILE)
@@ -326,11 +444,19 @@ else:
             st.markdown("### Upload Attendance (.zip)")
             zip_file_input = st.file_uploader("Upload Attendance (.zip)", type=["zip"], key="att_zip", label_visibility="collapsed")
             if zip_file_input is not None:
+                zip_bytes = zip_file_input.getbuffer().tobytes()
                 with open(uploaded_zip_path, "wb") as f:
-                    f.write(zip_file_input.getbuffer())
+                    f.write(zip_bytes)
+                with open(user_zip_path, "wb") as uf:
+                    uf.write(zip_bytes)
+                synced_ok, sync_msg = _sync_zip_to_github(zip_bytes, current_user)
+                if synced_ok:
+                    st.success(sync_msg)
+                else:
+                    st.info(sync_msg)
                 uploaded_zip = uploaded_zip_path
-            elif os.path.exists(uploaded_zip_path):
-                uploaded_zip = uploaded_zip_path
+            else:
+                uploaded_zip = _resolve_active_zip(user_zip_path, uploaded_zip_path)
 
             st.markdown("---")
             with st.expander("Admin Account Management", expanded=False):
@@ -369,9 +495,8 @@ else:
                 st.success("Workspace files wiped (registered accounts kept safe).")
                 st.rerun()
         else:
-            st.info("You have view-only access to attendance records, and can submit review or leave requests.")
-            if os.path.exists(uploaded_zip_path):
-                uploaded_zip = uploaded_zip_path
+            st.info("You have 24/7 view-only access to all published attendance records.")
+            uploaded_zip = _resolve_active_zip(user_zip_path, uploaded_zip_path)
 
     h_logo, h_title, h_right = st.columns([1.3, 6.2, 2.5])
     with h_logo:
@@ -589,298 +714,3 @@ else:
                     st.info("Upload your WhatsApp Attendance (.zip) file from the sidebar to view daily records.")
                 else:
                     st.info("No attendance data uploaded yet. Ask the Admin to upload the attendance ZIP.")
-
-    with main_right:
-        with st.container(border=True):
-            s_col1, s_col2 = st.columns([1.4, 1])
-            with s_col1:
-                st.markdown("### Daily Shareable Summary")
-            with s_col2:
-                st.markdown(
-                    "<div style='background:#4CAF50;color:#081A16;font-weight:700;"
-                    "padding:6px 10px;border-radius:8px;text-align:center;font-size:0.82rem;'>"
-                    "Copy to WhatsApp</div>",
-                    unsafe_allow_html=True,
-                )
-
-            if not daily_report.empty and selected_date is not None:
-                report_text = generate_shareable_report(daily_report, selected_date)
-                st.text_area("WhatsApp Report", report_text, height=195, label_visibility="collapsed", disabled=not is_admin)
-            else:
-                st.text_area("WhatsApp Report", "No daily report generated yet.", height=195, label_visibility="collapsed", disabled=True)
-
-        with st.container(border=True):
-            st.markdown("### Export Actions")
-
-            if not daily_report.empty and selected_date is not None:
-                csv_data = daily_report.drop(columns=["Timestamp", "Month"], errors="ignore").to_csv(index=False).encode("utf-8")
-                st.download_button(
-                    label="⬇  Download CSV",
-                    data=csv_data,
-                    file_name=f"{current_user}_attendance_{selected_date}.csv",
-                    mime="text/csv",
-                    use_container_width=True,
-                )
-            else:
-                st.button("⬇  Download CSV", disabled=True, use_container_width=True)
-
-            monthly_summary_df = pd.DataFrame()
-            selected_month = None
-            if not attendance_df.empty and "Month" in attendance_df.columns:
-                months = sorted(attendance_df["Month"].unique(), reverse=True)
-                selected_month = months[0]
-                monthly_summary_df = rules.calculate_monthly_attendance(attendance_df, selected_month, data_workspace)
-
-            if not monthly_summary_df.empty and selected_month is not None:
-                monthly_csv = monthly_summary_df.to_csv(index=False).encode("utf-8")
-                st.download_button(
-                    label="%  Download Monthly Summary %",
-                    data=monthly_csv,
-                    file_name=f"{current_user}_monthly_{selected_month}.csv",
-                    mime="text/csv",
-                    use_container_width=True,
-                )
-            else:
-                st.button("%  Download Monthly Summary %", disabled=True, use_container_width=True)
-
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    # --- ATTENDANCE REVIEW & LEAVE REQUESTS WORKFLOW ---
-    with st.container(border=True):
-        st.header("📝 Attendance Review & Leave Requests")
-        req_tab_att, req_tab_leave = st.tabs(["Attendance Review Requests", "Half-Day / Multi-Day Leave Requests"])
-
-        with req_tab_att:
-            if not is_admin:
-                emp_options = sorted(attendance_df["Employee"].dropna().astype(str).unique().tolist()) if (not attendance_df.empty and "Employee" in attendance_df.columns) else []
-                with st.form("viewer_att_review_form"):
-                    r_col1, r_col2 = st.columns(2)
-                    with r_col1:
-                        req_date = st.date_input("Attendance Date to Review", value=cal_focus_date)
-                    with r_col2:
-                        if emp_options:
-                            req_emp = st.selectbox("Employee Name in Roster/Chat", options=emp_options)
-                        else:
-                            req_emp = st.text_input("Employee Name in Roster/Chat", value=st.session_state.employee_name or current_user)
-                    req_reason = st.text_area("Reason (e.g., Present in office/group, marked absent by mistake)", height=85)
-                    req_submit = st.form_submit_button("Submit Attendance Review Request", use_container_width=True)
-                    if req_submit:
-                        clean_emp = (req_emp or "").strip()
-                        clean_reason = (req_reason or "").strip()
-                        if not clean_emp or not clean_reason:
-                            st.error("Please select/enter your Employee Name and provide a reason.")
-                        else:
-                            attendance_requests.append({
-                                "id": f"ATT-{len(attendance_requests) + 1:04d}",
-                                "submitted_by": current_user,
-                                "employee": clean_emp,
-                                "date": req_date.isoformat(),
-                                "reason": clean_reason,
-                                "status": "Pending",
-                                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                                "action_by": "",
-                                "action_at": "",
-                            })
-                            _save_json_list(att_req_path, attendance_requests)
-                            st.success("Attendance review request submitted. Status is now Pending review for that date.")
-                            st.rerun()
-
-            st.markdown("#### Submitted Attendance Review Requests")
-            visible_att_reqs = (
-                attendance_requests
-                if is_admin
-                else [r for r in attendance_requests if r.get("submitted_by") == current_user]
-            )
-            if visible_att_reqs:
-                att_req_df = pd.DataFrame(visible_att_reqs)
-                att_req_df.index = att_req_df.index + 1
-                att_req_df.insert(0, "S.No", att_req_df.index)
-                st.dataframe(att_req_df, use_container_width=True, hide_index=True)
-
-                if is_admin:
-                    pending_att = [r for r in attendance_requests if r.get("status") == "Pending"]
-                    if pending_att:
-                        pending_labels = [f"{r['id']} | {r['date']} | {r['employee']}" for r in pending_att]
-                        chosen_att_label = st.selectbox("Select Pending Attendance Request to Resolve", pending_labels, key="admin_att_req_sel")
-                        chosen_att_id = chosen_att_label.split(" | ", 1)[0].strip()
-                        act1, act2 = st.columns(2)
-                        with act1:
-                            if st.button("Approve & Mark Reviewed", use_container_width=True, key="approve_att_req"):
-                                now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-                                for r in attendance_requests:
-                                    if r.get("id") == chosen_att_id:
-                                        r["status"] = "Reviewed"
-                                        r["action_by"] = current_user
-                                        r["action_at"] = now_str
-                                        reviewed_map[f"{r['date']}|{r['employee']}"] = {
-                                            "status": "Reviewed",
-                                            "reviewed_by": current_user,
-                                            "reviewed_at": now_str,
-                                        }
-                                _save_json_dict(reviewed_path, reviewed_map)
-                                _save_json_list(att_req_path, attendance_requests)
-                                st.rerun()
-                        with act2:
-                            if st.button("Reject Request", use_container_width=True, key="reject_att_req"):
-                                now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-                                for r in attendance_requests:
-                                    if r.get("id") == chosen_att_id:
-                                        r["status"] = "Rejected"
-                                        r["action_by"] = current_user
-                                        r["action_at"] = now_str
-                                _save_json_list(att_req_path, attendance_requests)
-                                st.rerun()
-            else:
-                st.info("No attendance review requests yet.")
-
-        with req_tab_leave:
-            if not is_admin:
-                emp_options = sorted(attendance_df["Employee"].dropna().astype(str).unique().tolist()) if (not attendance_df.empty and "Employee" in attendance_df.columns) else []
-                with st.form("viewer_leave_form"):
-                    l_col1, l_col2, l_col3 = st.columns(3)
-                    with l_col1:
-                        leave_type = st.selectbox("Leave Type", ["Half Day Leave", "Full / Multi-Day Leave"])
-                    with l_col2:
-                        start_leave_date = st.date_input("Start Date", value=date.today(), key="leave_start_d")
-                    with l_col3:
-                        end_leave_date = st.date_input("End Date (same day for Half Day)", value=date.today(), key="leave_end_d")
-
-                    if emp_options:
-                        leave_emp = st.selectbox("Employee Name", options=emp_options, key="leave_emp_sel")
-                    else:
-                        leave_emp = st.text_input("Employee Name", value=st.session_state.employee_name or current_user, key="leave_emp_txt")
-
-                    leave_reason = st.text_area("Reason for Leave / Half Day", height=80, key="leave_reason_txt")
-                    uploaded_doc = st.file_uploader(
-                        "Attach Supporting Document (PDF, PNG, JPG, JPEG, DOCX)",
-                        type=["pdf", "png", "jpg", "jpeg", "docx"],
-                        key="leave_doc_uploader",
-                    )
-                    leave_submit = st.form_submit_button("Submit Leave Request to Admin", use_container_width=True)
-                    if leave_submit:
-                        eff_end = start_leave_date if leave_type == "Half Day Leave" else max(start_leave_date, end_leave_date)
-                        day_count = 0.5 if leave_type == "Half Day Leave" else len(_expand_date_range(start_leave_date, eff_end))
-                        clean_emp = (leave_emp or "").strip()
-                        clean_reason = (leave_reason or "").strip()
-                        if not clean_emp or not clean_reason:
-                            st.error("Please provide your Employee Name and reason for leave.")
-                        else:
-                            saved_doc_name = ""
-                            if uploaded_doc is not None:
-                                req_seq = f"LV-{len(leave_requests) + 1:04d}"
-                                saved_doc_name = f"{req_seq}_{_safe_filename(uploaded_doc.name)}"
-                                doc_full_path = os.path.join(leave_docs_path, saved_doc_name)
-                                with open(doc_full_path, "wb") as df_out:
-                                    df_out.write(uploaded_doc.getbuffer())
-
-                            leave_requests.append({
-                                "id": f"LV-{len(leave_requests) + 1:04d}",
-                                "submitted_by": current_user,
-                                "employee": clean_emp,
-                                "leave_type": leave_type,
-                                "start_date": start_leave_date.isoformat(),
-                                "end_date": eff_end.isoformat(),
-                                "days": day_count,
-                                "reason": clean_reason,
-                                "document": saved_doc_name,
-                                "status": "Pending",
-                                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                                "action_by": "",
-                                "action_at": "",
-                            })
-                            _save_json_list(leave_req_path, leave_requests)
-                            st.success("Leave request submitted to Admin.")
-                            st.rerun()
-
-            st.markdown("#### Submitted Leave Requests")
-            visible_leave_reqs = (
-                leave_requests
-                if is_admin
-                else [r for r in leave_requests if r.get("submitted_by") == current_user]
-            )
-            if visible_leave_reqs:
-                lv_df = pd.DataFrame(visible_leave_reqs)
-                lv_df.index = lv_df.index + 1
-                lv_df.insert(0, "S.No", lv_df.index)
-                st.dataframe(lv_df, use_container_width=True, hide_index=True)
-
-                docs_available = [r for r in visible_leave_reqs if r.get("document")]
-                if docs_available:
-                    doc_choices = {f"{r['id']} - {r['document']}": r["document"] for r in docs_available}
-                    pick_doc_label = st.selectbox("Download Attached Document", list(doc_choices.keys()), key="pick_leave_doc")
-                    chosen_doc_file = doc_choices[pick_doc_label]
-                    chosen_doc_path = os.path.join(leave_docs_path, chosen_doc_file)
-                    if os.path.exists(chosen_doc_path):
-                        with open(chosen_doc_path, "rb") as f_doc:
-                            st.download_button(
-                                label=f"⬇ Download {chosen_doc_file}",
-                                data=f_doc.read(),
-                                file_name=chosen_doc_file,
-                                use_container_width=True,
-                                key="dl_leave_doc_btn",
-                            )
-
-                if is_admin:
-                    pending_lvs = [r for r in leave_requests if r.get("status") == "Pending"]
-                    if pending_lvs:
-                        lv_labels = [
-                            f"{r['id']} | {r['employee']} | {r['leave_type']} ({r['start_date']} to {r['end_date']})"
-                            for r in pending_lvs
-                        ]
-                        chosen_lv_label = st.selectbox("Select Pending Leave Request", lv_labels, key="admin_lv_sel")
-                        chosen_lv_id = chosen_lv_label.split(" | ", 1)[0].strip()
-                        l_act1, l_act2 = st.columns(2)
-                        with l_act1:
-                            if st.button("Approve Leave", use_container_width=True, key="approve_lv_btn"):
-                                now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-                                for r in leave_requests:
-                                    if r.get("id") == chosen_lv_id:
-                                        r["status"] = "Approved"
-                                        r["action_by"] = current_user
-                                        r["action_at"] = now_str
-                                _save_json_list(leave_req_path, leave_requests)
-                                st.rerun()
-                        with l_act2:
-                            if st.button("Reject Leave", use_container_width=True, key="reject_lv_btn"):
-                                now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-                                for r in leave_requests:
-                                    if r.get("id") == chosen_lv_id:
-                                        r["status"] = "Rejected"
-                                        r["action_by"] = current_user
-                                        r["action_at"] = now_str
-                                _save_json_list(leave_req_path, leave_requests)
-                                st.rerun()
-            else:
-                st.info("No leave requests submitted yet.")
-
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    # --- MONTHLY ATTENDANCE SUMMARY SECTION ---
-    if not attendance_df.empty and "Month" in attendance_df.columns:
-        with st.container(border=True):
-            st.header("📊 Monthly Attendance Summary (%)")
-            months = sorted(attendance_df["Month"].unique(), reverse=True)
-            chosen_month = st.selectbox("Select Month for Overall Percentage", months, key="monthly_picker")
-            m_df = rules.calculate_monthly_attendance(attendance_df, chosen_month, data_workspace)
-
-            if not m_df.empty:
-                m_df = m_df.reset_index(drop=True)
-                m_df.index = m_df.index + 1
-                st.dataframe(
-                    m_df,
-                    use_container_width=True,
-                    column_config={
-                        "Attendance %": st.column_config.ProgressColumn(
-                            "Attendance %",
-                            format="%.2f%%",
-                            min_value=0,
-                            max_value=100,
-                        )
-                    },
-                )
-                st.text_area(
-                    "Monthly WhatsApp Summary",
-                    generate_monthly_shareable_report(m_df, chosen_month),
-                    height=160,
-                    disabled=not is_admin,
-                )
