@@ -1,10 +1,11 @@
 import os
+import re
 import json
 import zipfile
 import importlib
 import inspect
 import calendar
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import pandas as pd
 import streamlit as st
 import rules
@@ -19,6 +20,9 @@ importlib.reload(auth)
 
 LOGO_PATH = "logo.png"
 REVIEWED_FILE = "reviewed_overrides.json"
+ATTENDANCE_REQUESTS_FILE = "attendance_requests.json"
+LEAVE_REQUESTS_FILE = "leave_requests.json"
+LEAVE_DOCS_DIR = "leave_docs"
 
 st.set_page_config(
     page_title="TechNaka Attendance Analyzer",
@@ -31,8 +35,7 @@ if os.path.exists(LOGO_PATH):
     st.logo(LOGO_PATH, size="large")
 
 
-def load_reviewed_map(workspace_dir: str) -> dict:
-    path = os.path.join(workspace_dir, REVIEWED_FILE)
+def _load_json_dict(path: str) -> dict:
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -44,11 +47,43 @@ def load_reviewed_map(workspace_dir: str) -> dict:
     return {}
 
 
-def save_reviewed_map(workspace_dir: str, data: dict) -> None:
-    os.makedirs(workspace_dir, exist_ok=True)
-    path = os.path.join(workspace_dir, REVIEWED_FILE)
+def _save_json_dict(path: str, data: dict) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+
+
+def _load_json_list(path: str) -> list:
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return data
+        except Exception:
+            pass
+    return []
+
+
+def _save_json_list(path: str, data: list) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+def _safe_filename(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", (name or "document").strip())
+
+
+def _expand_date_range(start_d: date, end_d: date) -> list[str]:
+    if end_d < start_d:
+        start_d, end_d = end_d, start_d
+    days = []
+    cur = start_d
+    while cur <= end_d:
+        days.append(cur.isoformat())
+        cur += timedelta(days=1)
+    return days
 
 
 st.markdown(
@@ -256,7 +291,15 @@ else:
 
     private_emp_path = os.path.join(data_workspace, "employees.csv")
     uploaded_zip_path = os.path.join(data_workspace, "latest_attendance.zip")
-    reviewed_map = load_reviewed_map(data_workspace)
+    reviewed_path = os.path.join(data_workspace, REVIEWED_FILE)
+    att_req_path = os.path.join(data_workspace, ATTENDANCE_REQUESTS_FILE)
+    leave_req_path = os.path.join(data_workspace, LEAVE_REQUESTS_FILE)
+    leave_docs_path = os.path.join(data_workspace, LEAVE_DOCS_DIR)
+    os.makedirs(leave_docs_path, exist_ok=True)
+
+    reviewed_map = _load_json_dict(reviewed_path)
+    attendance_requests = _load_json_list(att_req_path)
+    leave_requests = _load_json_list(leave_req_path)
 
     uploaded_zip = None
 
@@ -326,7 +369,7 @@ else:
                 st.success("Workspace files wiped (registered accounts kept safe).")
                 st.rerun()
         else:
-            st.info("You have view-only access to all attendance records.")
+            st.info("You have view-only access to attendance records, and can submit review or leave requests.")
             if os.path.exists(uploaded_zip_path):
                 uploaded_zip = uploaded_zip_path
 
@@ -388,17 +431,23 @@ else:
                         else:
                             attendance_df = rules.apply_attendance_rules(chat_df)
 
-                        attendance_df["Reviewed By"] = ""
-                        if reviewed_map:
-                            def _apply_saved_review(row):
-                                key = f"{row['Date']}|{str(row['Employee']).strip()}"
-                                entry = reviewed_map.get(key)
-                                if entry and row["Status"] == "Pending review":
-                                    reviewer = entry.get("reviewed_by", "Admin") if isinstance(entry, dict) else "Admin"
-                                    return pd.Series(["Reviewed", reviewer])
-                                return pd.Series([row["Status"], ""])
+                        open_req_keys = {
+                            f"{r.get('date')}|{str(r.get('employee')).strip()}"
+                            for r in attendance_requests
+                            if r.get("status") == "Pending"
+                        }
 
-                            attendance_df[["Status", "Reviewed By"]] = attendance_df.apply(_apply_saved_review, axis=1)
+                        def _apply_status_and_reviewer(row):
+                            key = f"{row['Date']}|{str(row['Employee']).strip()}"
+                            entry = reviewed_map.get(key)
+                            if entry:
+                                reviewer = entry.get("reviewed_by", "Admin") if isinstance(entry, dict) else "Admin"
+                                return pd.Series(["Reviewed", reviewer])
+                            if key in open_req_keys:
+                                return pd.Series(["Pending review", ""])
+                            return pd.Series([row["Status"], ""])
+
+                        attendance_df[["Status", "Reviewed By"]] = attendance_df.apply(_apply_status_and_reviewer, axis=1)
                     else:
                         st.warning("Chat file opened, but no valid messages matched the date/time format.")
         except Exception as e:
@@ -407,6 +456,7 @@ else:
     if not attendance_df.empty and "Date" in attendance_df.columns:
         attendance_df["Month"] = pd.to_datetime(attendance_df["Date"]).dt.to_period("M").astype(str)
 
+    # --- KPI ROW + MINI CALENDAR ---
     k1, k2, k3, k4, kcal = st.columns([1.4, 1.4, 1.4, 1.4, 2.2])
 
     if not attendance_df.empty:
@@ -466,6 +516,7 @@ else:
 
     st.markdown("<br>", unsafe_allow_html=True)
 
+    # --- MAIN WORKSPACE GRID ---
     main_left, main_right = st.columns([6.3, 3.7])
 
     with main_left:
@@ -506,7 +557,13 @@ else:
                                         "reviewed_by": current_user,
                                         "reviewed_at": now_str,
                                     }
-                                save_reviewed_map(data_workspace, reviewed_map)
+                                    for req in attendance_requests:
+                                        if req.get("date") == str(selected_date) and req.get("employee") == emp_name and req.get("status") == "Pending":
+                                            req["status"] = "Reviewed"
+                                            req["action_by"] = current_user
+                                            req["action_at"] = now_str
+                                _save_json_dict(reviewed_path, reviewed_map)
+                                _save_json_list(att_req_path, attendance_requests)
                                 st.rerun()
                         with b_col2:
                             if st.button("✓ Mark All Pending Today as Reviewed", use_container_width=True):
@@ -518,7 +575,13 @@ else:
                                         "reviewed_by": current_user,
                                         "reviewed_at": now_str,
                                     }
-                                save_reviewed_map(data_workspace, reviewed_map)
+                                    for req in attendance_requests:
+                                        if req.get("date") == str(selected_date) and req.get("employee") == emp_name and req.get("status") == "Pending":
+                                            req["status"] = "Reviewed"
+                                            req["action_by"] = current_user
+                                            req["action_at"] = now_str
+                                _save_json_dict(reviewed_path, reviewed_map)
+                                _save_json_list(att_req_path, attendance_requests)
                                 st.rerun()
             else:
                 st.markdown("### Daily Attendance")
@@ -580,6 +643,219 @@ else:
             else:
                 st.button("%  Download Monthly Summary %", disabled=True, use_container_width=True)
 
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    # --- ATTENDANCE REVIEW & LEAVE REQUESTS WORKFLOW ---
+    with st.container(border=True):
+        st.header("📝 Attendance Review & Leave Requests")
+        req_tab_att, req_tab_leave = st.tabs(["Attendance Review Requests", "Half-Day / Multi-Day Leave Requests"])
+
+        with req_tab_att:
+            if not is_admin:
+                emp_options = sorted(attendance_df["Employee"].dropna().astype(str).unique().tolist()) if (not attendance_df.empty and "Employee" in attendance_df.columns) else []
+                with st.form("viewer_att_review_form"):
+                    r_col1, r_col2 = st.columns(2)
+                    with r_col1:
+                        req_date = st.date_input("Attendance Date to Review", value=cal_focus_date)
+                    with r_col2:
+                        if emp_options:
+                            req_emp = st.selectbox("Employee Name in Roster/Chat", options=emp_options)
+                        else:
+                            req_emp = st.text_input("Employee Name in Roster/Chat", value=st.session_state.employee_name or current_user)
+                    req_reason = st.text_area("Reason (e.g., Present in office/group, marked absent by mistake)", height=85)
+                    req_submit = st.form_submit_button("Submit Attendance Review Request", use_container_width=True)
+                    if req_submit:
+                        clean_emp = (req_emp or "").strip()
+                        clean_reason = (req_reason or "").strip()
+                        if not clean_emp or not clean_reason:
+                            st.error("Please select/enter your Employee Name and provide a reason.")
+                        else:
+                            attendance_requests.append({
+                                "id": f"ATT-{len(attendance_requests) + 1:04d}",
+                                "submitted_by": current_user,
+                                "employee": clean_emp,
+                                "date": req_date.isoformat(),
+                                "reason": clean_reason,
+                                "status": "Pending",
+                                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                                "action_by": "",
+                                "action_at": "",
+                            })
+                            _save_json_list(att_req_path, attendance_requests)
+                            st.success("Attendance review request submitted. Status is now Pending review for that date.")
+                            st.rerun()
+
+            st.markdown("#### Submitted Attendance Review Requests")
+            visible_att_reqs = (
+                attendance_requests
+                if is_admin
+                else [r for r in attendance_requests if r.get("submitted_by") == current_user]
+            )
+            if visible_att_reqs:
+                att_req_df = pd.DataFrame(visible_att_reqs)
+                att_req_df.index = att_req_df.index + 1
+                att_req_df.insert(0, "S.No", att_req_df.index)
+                st.dataframe(att_req_df, use_container_width=True, hide_index=True)
+
+                if is_admin:
+                    pending_att = [r for r in attendance_requests if r.get("status") == "Pending"]
+                    if pending_att:
+                        pending_labels = [f"{r['id']} | {r['date']} | {r['employee']}" for r in pending_att]
+                        chosen_att_label = st.selectbox("Select Pending Attendance Request to Resolve", pending_labels, key="admin_att_req_sel")
+                        chosen_att_id = chosen_att_label.split(" | ", 1)[0].strip()
+                        act1, act2 = st.columns(2)
+                        with act1:
+                            if st.button("Approve & Mark Reviewed", use_container_width=True, key="approve_att_req"):
+                                now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+                                for r in attendance_requests:
+                                    if r.get("id") == chosen_att_id:
+                                        r["status"] = "Reviewed"
+                                        r["action_by"] = current_user
+                                        r["action_at"] = now_str
+                                        reviewed_map[f"{r['date']}|{r['employee']}"] = {
+                                            "status": "Reviewed",
+                                            "reviewed_by": current_user,
+                                            "reviewed_at": now_str,
+                                        }
+                                _save_json_dict(reviewed_path, reviewed_map)
+                                _save_json_list(att_req_path, attendance_requests)
+                                st.rerun()
+                        with act2:
+                            if st.button("Reject Request", use_container_width=True, key="reject_att_req"):
+                                now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+                                for r in attendance_requests:
+                                    if r.get("id") == chosen_att_id:
+                                        r["status"] = "Rejected"
+                                        r["action_by"] = current_user
+                                        r["action_at"] = now_str
+                                _save_json_list(att_req_path, attendance_requests)
+                                st.rerun()
+            else:
+                st.info("No attendance review requests yet.")
+
+        with req_tab_leave:
+            if not is_admin:
+                emp_options = sorted(attendance_df["Employee"].dropna().astype(str).unique().tolist()) if (not attendance_df.empty and "Employee" in attendance_df.columns) else []
+                with st.form("viewer_leave_form"):
+                    l_col1, l_col2, l_col3 = st.columns(3)
+                    with l_col1:
+                        leave_type = st.selectbox("Leave Type", ["Half Day Leave", "Full / Multi-Day Leave"])
+                    with l_col2:
+                        start_leave_date = st.date_input("Start Date", value=date.today(), key="leave_start_d")
+                    with l_col3:
+                        end_leave_date = st.date_input("End Date (same day for Half Day)", value=date.today(), key="leave_end_d")
+
+                    if emp_options:
+                        leave_emp = st.selectbox("Employee Name", options=emp_options, key="leave_emp_sel")
+                    else:
+                        leave_emp = st.text_input("Employee Name", value=st.session_state.employee_name or current_user, key="leave_emp_txt")
+
+                    leave_reason = st.text_area("Reason for Leave / Half Day", height=80, key="leave_reason_txt")
+                    uploaded_doc = st.file_uploader(
+                        "Attach Supporting Document (PDF, PNG, JPG, JPEG, DOCX)",
+                        type=["pdf", "png", "jpg", "jpeg", "docx"],
+                        key="leave_doc_uploader",
+                    )
+                    leave_submit = st.form_submit_button("Submit Leave Request to Admin", use_container_width=True)
+                    if leave_submit:
+                        eff_end = start_leave_date if leave_type == "Half Day Leave" else max(start_leave_date, end_leave_date)
+                        day_count = 0.5 if leave_type == "Half Day Leave" else len(_expand_date_range(start_leave_date, eff_end))
+                        clean_emp = (leave_emp or "").strip()
+                        clean_reason = (leave_reason or "").strip()
+                        if not clean_emp or not clean_reason:
+                            st.error("Please provide your Employee Name and reason for leave.")
+                        else:
+                            saved_doc_name = ""
+                            if uploaded_doc is not None:
+                                req_seq = f"LV-{len(leave_requests) + 1:04d}"
+                                saved_doc_name = f"{req_seq}_{_safe_filename(uploaded_doc.name)}"
+                                doc_full_path = os.path.join(leave_docs_path, saved_doc_name)
+                                with open(doc_full_path, "wb") as df_out:
+                                    df_out.write(uploaded_doc.getbuffer())
+
+                            leave_requests.append({
+                                "id": f"LV-{len(leave_requests) + 1:04d}",
+                                "submitted_by": current_user,
+                                "employee": clean_emp,
+                                "leave_type": leave_type,
+                                "start_date": start_leave_date.isoformat(),
+                                "end_date": eff_end.isoformat(),
+                                "days": day_count,
+                                "reason": clean_reason,
+                                "document": saved_doc_name,
+                                "status": "Pending",
+                                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                                "action_by": "",
+                                "action_at": "",
+                            })
+                            _save_json_list(leave_req_path, leave_requests)
+                            st.success("Leave request submitted to Admin.")
+                            st.rerun()
+
+            st.markdown("#### Submitted Leave Requests")
+            visible_leave_reqs = (
+                leave_requests
+                if is_admin
+                else [r for r in leave_requests if r.get("submitted_by") == current_user]
+            )
+            if visible_leave_reqs:
+                lv_df = pd.DataFrame(visible_leave_reqs)
+                lv_df.index = lv_df.index + 1
+                lv_df.insert(0, "S.No", lv_df.index)
+                st.dataframe(lv_df, use_container_width=True, hide_index=True)
+
+                docs_available = [r for r in visible_leave_reqs if r.get("document")]
+                if docs_available:
+                    doc_choices = {f"{r['id']} - {r['document']}": r["document"] for r in docs_available}
+                    pick_doc_label = st.selectbox("Download Attached Document", list(doc_choices.keys()), key="pick_leave_doc")
+                    chosen_doc_file = doc_choices[pick_doc_label]
+                    chosen_doc_path = os.path.join(leave_docs_path, chosen_doc_file)
+                    if os.path.exists(chosen_doc_path):
+                        with open(chosen_doc_path, "rb") as f_doc:
+                            st.download_button(
+                                label=f"⬇ Download {chosen_doc_file}",
+                                data=f_doc.read(),
+                                file_name=chosen_doc_file,
+                                use_container_width=True,
+                                key="dl_leave_doc_btn",
+                            )
+
+                if is_admin:
+                    pending_lvs = [r for r in leave_requests if r.get("status") == "Pending"]
+                    if pending_lvs:
+                        lv_labels = [
+                            f"{r['id']} | {r['employee']} | {r['leave_type']} ({r['start_date']} to {r['end_date']})"
+                            for r in pending_lvs
+                        ]
+                        chosen_lv_label = st.selectbox("Select Pending Leave Request", lv_labels, key="admin_lv_sel")
+                        chosen_lv_id = chosen_lv_label.split(" | ", 1)[0].strip()
+                        l_act1, l_act2 = st.columns(2)
+                        with l_act1:
+                            if st.button("Approve Leave", use_container_width=True, key="approve_lv_btn"):
+                                now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+                                for r in leave_requests:
+                                    if r.get("id") == chosen_lv_id:
+                                        r["status"] = "Approved"
+                                        r["action_by"] = current_user
+                                        r["action_at"] = now_str
+                                _save_json_list(leave_req_path, leave_requests)
+                                st.rerun()
+                        with l_act2:
+                            if st.button("Reject Leave", use_container_width=True, key="reject_lv_btn"):
+                                now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+                                for r in leave_requests:
+                                    if r.get("id") == chosen_lv_id:
+                                        r["status"] = "Rejected"
+                                        r["action_by"] = current_user
+                                        r["action_at"] = now_str
+                                _save_json_list(leave_req_path, leave_requests)
+                                st.rerun()
+            else:
+                st.info("No leave requests submitted yet.")
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    # --- MONTHLY ATTENDANCE SUMMARY SECTION ---
     if not attendance_df.empty and "Month" in attendance_df.columns:
         with st.container(border=True):
             st.header("📊 Monthly Attendance Summary (%)")
