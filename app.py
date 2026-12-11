@@ -31,45 +31,6 @@ if os.path.exists(LOGO_PATH):
     st.logo(LOGO_PATH, size="large")
 
 
-def _safe_register(username, password, role="viewer", employee_name=""):
-    fn = getattr(auth, "register_user")
-    try:
-        return fn(username, password, role=role, employee_name=employee_name)
-    except TypeError:
-        return fn(username, password)
-
-
-def _safe_authenticate(username, password):
-    fn = getattr(auth, "authenticate_user")
-    result = fn(username, password)
-    if isinstance(result, tuple) and len(result) == 2:
-        ok, info = result
-        if isinstance(info, dict):
-            return ok, info
-        if ok:
-            return True, {"username": str(username).strip().lower(), "role": "admin", "employee_name": ""}
-    if result is True:
-        return True, {"username": str(username).strip().lower(), "role": "admin", "employee_name": ""}
-    return False, None
-
-
-def _safe_reset_password(username, verification_input, new_password):
-    fn = getattr(auth, "reset_password", None)
-    if callable(fn):
-        return fn(username, verification_input, new_password)
-    return False, "Password reset is not available in auth.py."
-
-
-def _safe_workspace(username):
-    fn = getattr(auth, "get_user_workspace")
-    return fn(username)
-
-
-def _safe_delete_data(username):
-    fn = getattr(auth, "delete_user_data")
-    return fn(username)
-
-
 def load_reviewed_map(workspace_dir: str) -> dict:
     path = os.path.join(workspace_dir, REVIEWED_FILE)
     if os.path.exists(path):
@@ -235,17 +196,17 @@ if not st.session_state.authenticated or not st.session_state.username:
             else:
                 st.warning("Place logo.png in the project folder to display the TechNaka logo.")
             st.markdown("### TechNaka Attendance Analyzer")
-            st.caption("Registered accounts remain saved permanently; admins manage attendance reviews.")
+            st.caption("View-only accounts can register or reset passwords here. Admin accounts are managed by admins.")
 
-        tab_login, tab_register, tab_forgot = st.tabs(["Login", "Create Account", "Forgot Password"])
+        tab_login, tab_register, tab_forgot = st.tabs(["Login", "Create View Account", "Forgot Password"])
 
         with tab_login:
             with st.form("login_form"):
-                login_user = st.text_input("Username")
+                login_user = st.text_input("Username / Admin ID")
                 login_pass = st.text_input("Password", type="password")
                 submitted = st.form_submit_button("Login", use_container_width=True)
                 if submitted:
-                    ok, user_info = _safe_authenticate(login_user, login_pass)
+                    ok, user_info = auth.authenticate_user(login_user, login_pass)
                     if ok and user_info:
                         st.session_state.authenticated = True
                         st.session_state.username = user_info["username"]
@@ -257,13 +218,12 @@ if not st.session_state.authenticated or not st.session_state.username:
 
         with tab_register:
             with st.form("register_form"):
-                new_user = st.text_input("Choose Username (letters & numbers only)")
+                new_user = st.text_input("Choose Viewer Username")
                 new_pass = st.text_input("Choose Password (min 6 chars)", type="password")
-                reg_role = st.selectbox("Account Role", ["viewer", "admin"], help="First account created is automatically Admin.")
-                emp_display_name = st.text_input("Employee Name in Chat/Roster (optional, used for password recovery)")
-                reg_submitted = st.form_submit_button("Register", use_container_width=True)
+                emp_display_name = st.text_input("Employee Name (optional, for password recovery)")
+                reg_submitted = st.form_submit_button("Create View Account", use_container_width=True)
                 if reg_submitted:
-                    ok, msg = _safe_register(new_user, new_pass, role=reg_role, employee_name=emp_display_name)
+                    ok, msg = auth.register_viewer_user(new_user, new_pass, employee_name=emp_display_name)
                     if ok:
                         st.success(msg)
                     else:
@@ -271,15 +231,15 @@ if not st.session_state.authenticated or not st.session_state.username:
 
         with tab_forgot:
             with st.form("forgot_password_form"):
-                fp_user = st.text_input("Registered Username")
+                fp_user = st.text_input("Viewer Username")
                 fp_verify = st.text_input(
                     "Registered Employee Name (or Recovery Key)",
-                    help="Enter the employee name you registered with, or recovery key TECHNKA2026.",
+                    help="Enter your registered Employee Name or recovery key TECHNKA2026.",
                 )
                 fp_new_pass = st.text_input("New Password (min 6 chars)", type="password")
-                fp_submitted = st.form_submit_button("Reset Password", use_container_width=True)
+                fp_submitted = st.form_submit_button("Reset Viewer Password", use_container_width=True)
                 if fp_submitted:
-                    ok, msg = _safe_reset_password(fp_user, fp_verify, fp_new_pass)
+                    ok, msg = auth.reset_viewer_password(fp_user, fp_verify, fp_new_pass)
                     if ok:
                         st.success(msg)
                     else:
@@ -288,25 +248,11 @@ if not st.session_state.authenticated or not st.session_state.username:
 else:
     current_user = st.session_state.username
     current_role = st.session_state.role
-    current_emp_name = st.session_state.employee_name
     is_admin = current_role == "admin"
 
-    users_db = {}
-    if os.path.exists("users.json"):
-        try:
-            with open("users.json", "r", encoding="utf-8") as f:
-                users_db = json.load(f)
-        except Exception:
-            users_db = {}
-
-    if is_admin:
-        data_workspace = _safe_workspace(current_user)
-    else:
-        admin_user = next(
-            (u for u, info in users_db.items() if isinstance(info, dict) and info.get("role") == "admin"),
-            current_user,
-        )
-        data_workspace = _safe_workspace(admin_user)
+    admin_list = auth.list_admin_usernames()
+    primary_admin = admin_list[0] if admin_list else current_user
+    data_workspace = auth.get_user_workspace(current_user if is_admin else primary_admin)
 
     private_emp_path = os.path.join(data_workspace, "employees.csv")
     uploaded_zip_path = os.path.join(data_workspace, "latest_attendance.zip")
@@ -344,12 +290,43 @@ else:
                 uploaded_zip = uploaded_zip_path
 
             st.markdown("---")
+            with st.expander("Admin Account Management", expanded=False):
+                st.caption("Admin IDs must contain 'admin' (e.g., adminravi@123).")
+                with st.form("create_admin_form"):
+                    adm_id_input = st.text_input("New Admin ID (must include 'admin')")
+                    adm_pass_input = st.text_input("Admin Password (min 6 chars)", type="password")
+                    adm_label_input = st.text_input("Display Name (e.g., Aditya, Ravi, Manish)")
+                    adm_create_btn = st.form_submit_button("Create Admin ID", use_container_width=True)
+                    if adm_create_btn:
+                        ok, msg = auth.create_admin_account(
+                            current_role, adm_id_input, adm_pass_input, employee_name=adm_label_input
+                        )
+                        if ok:
+                            st.success(msg)
+                            st.rerun()
+                        else:
+                            st.error(msg)
+
+                st.markdown("---")
+                current_admins = auth.list_admin_usernames()
+                with st.form("reset_admin_pass_form"):
+                    target_adm = st.selectbox("Select Admin Account", options=current_admins)
+                    new_adm_pass = st.text_input("New Admin Password (min 6 chars)", type="password")
+                    adm_reset_btn = st.form_submit_button("Reset Admin Password", use_container_width=True)
+                    if adm_reset_btn:
+                        ok, msg = auth.admin_reset_admin_password(current_role, target_adm, new_adm_pass)
+                        if ok:
+                            st.success(msg)
+                        else:
+                            st.error(msg)
+
+            st.markdown("---")
             if st.button("Wipe My Private Data", use_container_width=True):
-                _safe_delete_data(current_user)
+                auth.delete_user_data(current_user)
                 st.success("Workspace files wiped (registered accounts kept safe).")
                 st.rerun()
         else:
-            st.info("You have view-only access to all attendance records. Only an Admin can upload files, edit statuses, or clear workspace data.")
+            st.info("You have view-only access to all attendance records.")
             if os.path.exists(uploaded_zip_path):
                 uploaded_zip = uploaded_zip_path
 
@@ -430,7 +407,6 @@ else:
     if not attendance_df.empty and "Date" in attendance_df.columns:
         attendance_df["Month"] = pd.to_datetime(attendance_df["Date"]).dt.to_period("M").astype(str)
 
-    # --- KPI ROW + MINI CALENDAR ---
     k1, k2, k3, k4, kcal = st.columns([1.4, 1.4, 1.4, 1.4, 2.2])
 
     if not attendance_df.empty:
@@ -490,7 +466,6 @@ else:
 
     st.markdown("<br>", unsafe_allow_html=True)
 
-    # --- MAIN WORKSPACE GRID ---
     main_left, main_right = st.columns([6.3, 3.7])
 
     with main_left:
@@ -605,7 +580,6 @@ else:
             else:
                 st.button("%  Download Monthly Summary %", disabled=True, use_container_width=True)
 
-    # --- MONTHLY ATTENDANCE SUMMARY SECTION (VISIBLE TO BOTH ADMIN & VIEWER) ---
     if not attendance_df.empty and "Month" in attendance_df.columns:
         with st.container(border=True):
             st.header("📊 Monthly Attendance Summary (%)")
