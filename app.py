@@ -99,6 +99,10 @@ def _safe_filename(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", (name or "document").strip())
 
 
+def _normalize_emp_key(name: str) -> str:
+    return re.sub(r"\s+", " ", (name or "").strip()).lower()
+
+
 def _expand_date_range(start_d: date, end_d: date) -> list[str]:
     if end_d < start_d:
         start_d, end_d = end_d, start_d
@@ -108,6 +112,138 @@ def _expand_date_range(start_d: date, end_d: date) -> list[str]:
         days.append(cur.isoformat())
         cur += timedelta(days=1)
     return days
+
+
+def _build_approved_leave_lookup(leave_reqs: list[dict]) -> dict[tuple[str, str], dict]:
+    """Map (iso_date, normalized_emp_name) -> approved leave metadata."""
+    lookup: dict[tuple[str, str], dict] = {}
+    for req in leave_reqs:
+        if str(req.get("status", "")).strip() != "Approved":
+            continue
+        emp_display = str(req.get("employee", "")).strip()
+        emp_norm = _normalize_emp_key(emp_display)
+        if not emp_norm:
+            continue
+        try:
+            s_date = date.fromisoformat(str(req.get("start_date", "")).strip())
+            e_date = date.fromisoformat(str(req.get("end_date", "")).strip())
+        except ValueError:
+            continue
+        is_half = "half" in str(req.get("leave_type", "")).lower() or float(req.get("days", 1)) == 0.5
+        status_label = "Half Day" if is_half else "Approved Leave"
+        approver = str(req.get("action_by", "Admin")).strip() or "Admin"
+        for d_iso in _expand_date_range(s_date, e_date):
+            lookup[(d_iso, emp_norm)] = {
+                "status": status_label,
+                "approved_by": approver,
+                "employee_display": emp_display,
+                "leave_id": req.get("id", ""),
+            }
+    return lookup
+
+
+def _apply_approved_leaves_to_df(df: pd.DataFrame, leave_lookup: dict[tuple[str, str], dict]) -> pd.DataFrame:
+    if not leave_lookup:
+        return df
+
+    work_df = df.copy()
+    if not work_df.empty:
+        work_df["_date_str"] = work_df["Date"].astype(str).str.strip()
+        work_df["_emp_norm"] = work_df["Employee"].astype(str).map(_normalize_emp_key)
+    else:
+        work_df = pd.DataFrame(columns=["Date", "Employee", "Time", "Has Media", "Status", "Reviewed By", "_date_str", "_emp_norm"])
+
+    existing_pairs = set(zip(work_df["_date_str"], work_df["_emp_norm"]))
+    canonical_names = {}
+    for _, row in work_df.iterrows():
+        if row["_emp_norm"] not in canonical_names:
+            canonical_names[row["_emp_norm"]] = str(row["Employee"]).strip()
+
+    for idx, row in work_df.iterrows():
+        pair = (row["_date_str"], row["_emp_norm"])
+        if pair in leave_lookup:
+            meta = leave_lookup[pair]
+            work_df.at[idx, "Status"] = meta["status"]
+            work_df.at[idx, "Reviewed By"] = meta["approved_by"]
+
+    extra_rows = []
+    for (d_iso, emp_norm), meta in leave_lookup.items():
+        if (d_iso, emp_norm) not in existing_pairs:
+            new_row = {col: "" for col in work_df.columns if not col.startswith("_")}
+            new_row["Date"] = d_iso
+            new_row["Employee"] = canonical_names.get(emp_norm, meta["employee_display"])
+            new_row["Time"] = "—"
+            if "Has Media" in new_row:
+                new_row["Has Media"] = False
+            new_row["Status"] = meta["status"]
+            new_row["Reviewed By"] = meta["approved_by"]
+            extra_rows.append(new_row)
+
+    work_df = work_df.drop(columns=["_date_str", "_emp_norm"], errors="ignore")
+    if extra_rows:
+        work_df = pd.concat([work_df, pd.DataFrame(extra_rows)], ignore_index=True)
+    return work_df
+
+
+def _calculate_monthly_with_leaves(att_df: pd.DataFrame, month_str: str, workspace_dir: str) -> pd.DataFrame:
+    base_df = rules.calculate_monthly_attendance(att_df, month_str, workspace_dir)
+    if att_df.empty or "Month" not in att_df.columns:
+        return base_df
+
+    month_slice = att_df[att_df["Month"] == month_str].copy()
+    if month_slice.empty:
+        return base_df
+
+    month_slice["_emp_norm"] = month_slice["Employee"].astype(str).map(_normalize_emp_key)
+    half_counts = (
+        month_slice[month_slice["Status"] == "Half Day"]
+        .groupby("_emp_norm")["Date"]
+        .nunique()
+        .to_dict()
+    )
+    leave_counts = (
+        month_slice[month_slice["Status"] == "Approved Leave"]
+        .groupby("_emp_norm")["Date"]
+        .nunique()
+        .to_dict()
+    )
+
+    if base_df.empty:
+        return base_df
+
+    result_df = base_df.copy()
+    emp_col = next((c for c in result_df.columns if c.lower() in ("employee", "name", "employee name")), result_df.columns[0])
+    total_col = next((c for c in result_df.columns if "total" in c.lower() and "day" in c.lower()), None)
+    present_col = next((c for c in result_df.columns if "present" in c.lower()), None)
+
+    half_col_vals = []
+    leave_col_vals = []
+    updated_pct_vals = []
+
+    for _, row in result_df.iterrows():
+        e_norm = _normalize_emp_key(str(row[emp_col]))
+        h_days = int(half_counts.get(e_norm, 0))
+        l_days = int(leave_counts.get(e_norm, 0))
+        half_col_vals.append(h_days)
+        leave_col_vals.append(l_days)
+
+        if total_col and present_col and pd.notna(row[total_col]) and float(row[total_col]) > 0:
+            total_d = float(row[total_col])
+            raw_present = float(row[present_col]) if pd.notna(row[present_col]) else 0.0
+            # rules.py may not count Approved Leave or Half Day as Present; add exact leave credits
+            effective_present = min(total_d, raw_present + (0.5 * h_days) + (1.0 * l_days))
+            updated_pct_vals.append(round((effective_present / total_d) * 100.0, 2))
+        elif "Attendance %" in result_df.columns:
+            updated_pct_vals.append(float(row["Attendance %"]))
+        else:
+            updated_pct_vals.append(0.0)
+
+    result_df["Half Days"] = half_col_vals
+    result_df["Approved Leaves"] = leave_col_vals
+    if "Attendance %" in result_df.columns:
+        result_df["Attendance %"] = updated_pct_vals
+
+    return result_df
 
 
 def _get_secret_or_env(key: str) -> str:
@@ -483,6 +619,7 @@ else:
     reviewed_map = _load_json_dict(reviewed_path)
     attendance_requests = _load_json_list(att_req_path)
     leave_requests = _load_json_list(leave_req_path)
+    approved_leave_lookup = _build_approved_leave_lookup(leave_requests)
 
     uploaded_zip = None
 
@@ -618,39 +755,45 @@ else:
                     st.warning(parse_err)
             elif not raw_att_df.empty:
                 attendance_df = raw_att_df.copy()
+                normalized_reviewed = {
+                    f"{k.split('|', 1)[0].strip()}|{_normalize_emp_key(k.split('|', 1)[1])}": v
+                    for k, v in reviewed_map.items()
+                    if "|" in k
+                }
                 open_req_keys = {
-                    f"{r.get('date')}|{str(r.get('employee')).strip()}"
+                    f"{str(r.get('date')).strip()}|{_normalize_emp_key(str(r.get('employee')))}"
                     for r in attendance_requests
                     if r.get("status") == "Pending"
                 }
 
                 def _apply_status_and_reviewer(row):
-                    key = f"{row['Date']}|{str(row['Employee']).strip()}"
-                    entry = reviewed_map.get(key)
+                    norm_key = f"{str(row['Date']).strip()}|{_normalize_emp_key(str(row['Employee']))}"
+                    entry = normalized_reviewed.get(norm_key)
                     if entry:
                         reviewer = entry.get("reviewed_by", "Admin") if isinstance(entry, dict) else "Admin"
                         return pd.Series(["Reviewed", reviewer])
-                    if key in open_req_keys:
+                    if norm_key in open_req_keys:
                         return pd.Series(["Pending review", ""])
                     return pd.Series([row["Status"], ""])
 
                 attendance_df[["Status", "Reviewed By"]] = attendance_df.apply(_apply_status_and_reviewer, axis=1)
+                attendance_df = _apply_approved_leaves_to_df(attendance_df, approved_leave_lookup)
         except Exception as e:
             st.error(f"Error reading ZIP file: {e}")
 
     if not attendance_df.empty and "Date" in attendance_df.columns:
-        attendance_df["Month"] = pd.to_datetime(attendance_df["Date"]).dt.to_period("M").astype(str)
+        attendance_df["Date"] = attendance_df["Date"].astype(str).str.strip()
+        attendance_df["Month"] = pd.to_datetime(attendance_df["Date"], errors="coerce").dt.to_period("M").astype(str)
 
     # --- KPI ROW + MINI CALENDAR ---
     k1, k2, k3, k4, kcal = st.columns([1.4, 1.4, 1.4, 1.4, 2.2])
 
     if not attendance_df.empty:
         dates = sorted(attendance_df["Date"].unique(), reverse=True)
-        default_dt = dates[0]
-        if isinstance(default_dt, pd.Timestamp):
-            cal_focus_date = default_dt.date()
-        elif isinstance(default_dt, date):
-            cal_focus_date = default_dt
+        try:
+            cal_focus_date = date.fromisoformat(str(dates[0]))
+        except ValueError:
+            cal_focus_date = date.today()
 
     with k1:
         staff_val = 0 if attendance_df.empty else len(attendance_df["Employee"].unique())
@@ -664,11 +807,11 @@ else:
         )
 
     with k2:
-        p_val = 0 if attendance_df.empty else int(attendance_df["Status"].isin(["Present", "Reviewed"]).sum())
+        p_val = 0 if attendance_df.empty else int(attendance_df["Status"].isin(["Present", "Reviewed", "Approved Leave", "Half Day"]).sum())
         st.markdown(
             f"""
         <div class="kpi-card kpi-green">
-            <div class="kpi-title">Present Today</div>
+            <div class="kpi-title">Present / Approved</div>
             <div class="kpi-value">{p_val}</div>
         </div>""",
             unsafe_allow_html=True,
@@ -743,7 +886,11 @@ else:
                                         "reviewed_at": now_str,
                                     }
                                     for req in attendance_requests:
-                                        if req.get("date") == str(selected_date) and req.get("employee") == emp_name and req.get("status") == "Pending":
+                                        if (
+                                            req.get("date") == str(selected_date)
+                                            and _normalize_emp_key(req.get("employee", "")) == _normalize_emp_key(emp_name)
+                                            and req.get("status") == "Pending"
+                                        ):
                                             req["status"] = "Reviewed"
                                             req["action_by"] = current_user
                                             req["action_at"] = now_str
@@ -761,7 +908,11 @@ else:
                                         "reviewed_at": now_str,
                                     }
                                     for req in attendance_requests:
-                                        if req.get("date") == str(selected_date) and req.get("employee") == emp_name and req.get("status") == "Pending":
+                                        if (
+                                            req.get("date") == str(selected_date)
+                                            and _normalize_emp_key(req.get("employee", "")) == _normalize_emp_key(emp_name)
+                                            and req.get("status") == "Pending"
+                                        ):
                                             req["status"] = "Reviewed"
                                             req["action_by"] = current_user
                                             req["action_at"] = now_str
@@ -814,7 +965,7 @@ else:
             if not attendance_df.empty and "Month" in attendance_df.columns:
                 months = sorted(attendance_df["Month"].unique(), reverse=True)
                 selected_month = months[0]
-                monthly_summary_df = rules.calculate_monthly_attendance(attendance_df, selected_month, data_workspace)
+                monthly_summary_df = _calculate_monthly_with_leaves(attendance_df, selected_month, data_workspace)
 
             if not monthly_summary_df.empty and selected_month is not None:
                 monthly_csv = monthly_summary_df.to_csv(index=False).encode("utf-8")
@@ -1062,7 +1213,7 @@ else:
             st.header("📊 Monthly Attendance Summary (%)")
             months = sorted(attendance_df["Month"].unique(), reverse=True)
             chosen_month = st.selectbox("Select Month for Overall Percentage", months, key="monthly_picker")
-            m_df = rules.calculate_monthly_attendance(attendance_df, chosen_month, data_workspace)
+            m_df = _calculate_monthly_with_leaves(attendance_df, chosen_month, data_workspace)
 
             if not m_df.empty:
                 m_df = m_df.reset_index(drop=True)
