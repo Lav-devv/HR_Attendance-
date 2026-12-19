@@ -599,6 +599,15 @@ if not st.session_state.authenticated or not st.session_state.username:
                         st.error(msg)
 
 else:
+    st.success(f"POST-LOGIN REACHED: {st.session_state.username} ({st.session_state.role})")
+    if st.checkbox("Run safe debug mode (skip ZIP/rules)"):
+        st.write("Debug mode active — login state is working.")
+        if st.button("Logout from Debug Mode"):
+            _reset_auth_state()
+            st.session_state.gh_restore_attempted = False
+            st.rerun()
+        st.stop()
+
     try:
         current_user = st.session_state.username
         current_role = st.session_state.role
