@@ -5,54 +5,35 @@ import base64
 import zipfile
 import tempfile
 import inspect
-import calendar
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 import urllib.request
 import urllib.error
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 import rules
 from parser import parse_chat
-from report import generate_shareable_report, generate_monthly_shareable_report
+from report import generate_shareable_report
 import auth
 
 LOGO_PATH = "logo.png"
 REVIEWED_FILE = "reviewed_overrides.json"
 ATTENDANCE_REQUESTS_FILE = "attendance_requests.json"
 LEAVE_REQUESTS_FILE = "leave_requests.json"
-LEAVE_DOCS_DIR = "leave_docs"
 SHARED_DATA_DIR = os.path.join("workspaces", "_shared_attendance")
 SHARED_ZIP_FILENAME = "latest_attendance.zip"
 REPO_SHARED_ZIP_PATH = "shared_data/latest_attendance.zip"
 
 MAX_ZIP_MB = 50
-MAX_DOC_MB = 15
 MAX_REQUEST_ROWS = 100
 
 st.set_page_config(
     page_title="TechNaka Attendance Analyzer",
     page_icon=LOGO_PATH if os.path.exists(LOGO_PATH) else "📊",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
-
-
-def _atomic_write_json(path: str, payload) -> None:
-    folder = os.path.dirname(path)
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=folder or ".")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
-            json.dump(payload, tmp_f, indent=2)
-        os.replace(tmp_path, path)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
 
 
 def _load_json_dict(path: str) -> dict:
@@ -67,10 +48,6 @@ def _load_json_dict(path: str) -> dict:
     return {}
 
 
-def _save_json_dict(path: str, data: dict) -> None:
-    _atomic_write_json(path, data)
-
-
 def _load_json_list(path: str) -> list:
     if os.path.exists(path):
         try:
@@ -81,14 +58,6 @@ def _load_json_list(path: str) -> list:
         except Exception:
             pass
     return []
-
-
-def _save_json_list(path: str, data: list) -> None:
-    _atomic_write_json(path, data)
-
-
-def _safe_filename(name: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]", "_", (name or "document").strip())
 
 
 def _normalize_emp_key(name: str) -> str:
@@ -128,110 +97,23 @@ def _build_approved_leave_lookup(leave_reqs: list[dict]) -> dict[tuple[str, str]
                 "status": status_label,
                 "approved_by": approver,
                 "employee_display": emp_display,
-                "leave_id": req.get("id", ""),
             }
     return lookup
 
 
 def _apply_approved_leaves_to_df(df: pd.DataFrame, leave_lookup: dict[tuple[str, str], dict]) -> pd.DataFrame:
-    if not leave_lookup:
+    if not leave_lookup or df.empty:
         return df
-
     work_df = df.copy()
-    if not work_df.empty:
-        work_df["_date_str"] = work_df["Date"].astype(str).str.strip()
-        work_df["_emp_norm"] = work_df["Employee"].astype(str).map(_normalize_emp_key)
-    else:
-        work_df = pd.DataFrame(
-            columns=["Date", "Employee", "Time", "Has Media", "Status", "Reviewed By", "_date_str", "_emp_norm"]
-        )
-
-    existing_pairs = set(zip(work_df["_date_str"], work_df["_emp_norm"]))
-    canonical_names = {}
-    for _, row in work_df.iterrows():
-        if row["_emp_norm"] not in canonical_names:
-            canonical_names[row["_emp_norm"]] = str(row["Employee"]).strip()
-
+    work_df["_date_str"] = work_df["Date"].astype(str).str.strip()
+    work_df["_emp_norm"] = work_df["Employee"].astype(str).map(_normalize_emp_key)
     for idx, row in work_df.iterrows():
         pair = (row["_date_str"], row["_emp_norm"])
         if pair in leave_lookup:
             meta = leave_lookup[pair]
             work_df.at[idx, "Status"] = meta["status"]
             work_df.at[idx, "Reviewed By"] = meta["approved_by"]
-
-    extra_rows = []
-    for (d_iso, emp_norm), meta in leave_lookup.items():
-        if (d_iso, emp_norm) not in existing_pairs:
-            new_row = {col: "" for col in work_df.columns if not col.startswith("_")}
-            new_row["Date"] = d_iso
-            new_row["Employee"] = canonical_names.get(emp_norm, meta["employee_display"])
-            new_row["Time"] = "—"
-            if "Has Media" in new_row:
-                new_row["Has Media"] = False
-            new_row["Status"] = meta["status"]
-            new_row["Reviewed By"] = meta["approved_by"]
-            extra_rows.append(new_row)
-
-    work_df = work_df.drop(columns=["_date_str", "_emp_norm"], errors="ignore")
-    if extra_rows:
-        work_df = pd.concat([work_df, pd.DataFrame(extra_rows)], ignore_index=True)
-    return work_df
-
-
-def _calculate_monthly_with_leaves(att_df: pd.DataFrame, month_str: str, workspace_dir: str) -> pd.DataFrame:
-    base_df = rules.calculate_monthly_attendance(att_df, month_str, workspace_dir)
-    if att_df.empty or "Month" not in att_df.columns:
-        return base_df
-
-    month_slice = att_df[att_df["Month"] == month_str].copy()
-    if month_slice.empty:
-        return base_df
-
-    month_slice["_emp_norm"] = month_slice["Employee"].astype(str).map(_normalize_emp_key)
-    half_counts = (
-        month_slice[month_slice["Status"] == "Half Day"]
-        .groupby("_emp_norm")["Date"]
-        .nunique()
-        .to_dict()
-    )
-    leave_counts = (
-        month_slice[month_slice["Status"] == "Approved Leave"]
-        .groupby("_emp_norm")["Date"]
-        .nunique()
-        .to_dict()
-    )
-
-    if base_df.empty:
-        return base_df
-
-    result_df = base_df.copy()
-    emp_col = next((c for c in result_df.columns if c.lower() in ("employee", "name", "employee name")), result_df.columns[0])
-    total_col = next((c for c in result_df.columns if "total" in c.lower() and "day" in c.lower()), None)
-    present_col = next((c for c in result_df.columns if "present" in c.lower()), None)
-
-    half_col_vals, leave_col_vals, updated_pct_vals = [], [], []
-    for _, row in result_df.iterrows():
-        e_norm = _normalize_emp_key(str(row[emp_col]))
-        h_days = int(half_counts.get(e_norm, 0))
-        l_days = int(leave_counts.get(e_norm, 0))
-        half_col_vals.append(h_days)
-        leave_col_vals.append(l_days)
-
-        if total_col and present_col and pd.notna(row[total_col]) and float(row[total_col]) > 0:
-            total_d = float(row[total_col])
-            raw_present = float(row[present_col]) if pd.notna(row[present_col]) else 0.0
-            effective_present = min(total_d, raw_present + (0.5 * h_days) + (1.0 * l_days))
-            updated_pct_vals.append(round((effective_present / total_d) * 100.0, 2))
-        elif "Attendance %" in result_df.columns:
-            updated_pct_vals.append(float(row["Attendance %"]))
-        else:
-            updated_pct_vals.append(0.0)
-
-    result_df["Half Days"] = half_col_vals
-    result_df["Approved Leaves"] = leave_col_vals
-    if "Attendance %" in result_df.columns:
-        result_df["Attendance %"] = updated_pct_vals
-    return result_df
+    return work_df.drop(columns=["_date_str", "_emp_norm"], errors="ignore")
 
 
 def _get_secret_or_env(key: str) -> str:
@@ -251,14 +133,12 @@ def _sync_zip_to_github(zip_bytes: bytes, uploaded_by: str) -> tuple[bool, str]:
     branch = _get_secret_or_env("GITHUB_BRANCH") or "main"
     if not token or not repo:
         return False, "Saved locally in workspace."
-
     api_url = f"https://api.github.com/repos/{repo}/contents/{REPO_SHARED_ZIP_PATH}"
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "User-Agent": "TechNaka-Attendance-Analyzer",
     }
-
     existing_sha = None
     try:
         req = urllib.request.Request(f"{api_url}?ref={branch}", headers=headers, method="GET")
@@ -277,7 +157,6 @@ def _sync_zip_to_github(zip_bytes: bytes, uploaded_by: str) -> tuple[bool, str]:
     }
     if existing_sha:
         payload["sha"] = existing_sha
-
     try:
         put_req = urllib.request.Request(
             api_url,
@@ -329,16 +208,6 @@ def _load_parsed_attendance_cached(zip_path: str, zip_mtime: float, zip_size: in
     return df, ""
 
 
-def _filter_request_rows(rows: list[dict], status_filter: str, employee_query: str) -> list[dict]:
-    filtered = rows
-    if status_filter and status_filter != "All":
-        filtered = [r for r in filtered if str(r.get("status", "")).lower() == status_filter.lower()]
-    q = (employee_query or "").strip().lower()
-    if q:
-        filtered = [r for r in filtered if q in str(r.get("employee", "")).lower() or q in str(r.get("submitted_by", "")).lower()]
-    return filtered[-MAX_REQUEST_ROWS:]
-
-
 def _reset_auth_state() -> None:
     st.session_state.authenticated = False
     st.session_state.username = None
@@ -346,22 +215,126 @@ def _reset_auth_state() -> None:
     st.session_state.employee_name = ""
 
 
+def _pill_html(label: str, kind: str) -> str:
+    palette = {
+        "ok": ("#ECFDF5", "#047857", "#A7F3D0"),
+        "warn": ("#FFFBEB", "#B45309", "#FDE68A"),
+        "bad": ("#FEF2F2", "#BE123C", "#FECDD3"),
+        "info": ("#EEF2FF", "#4338CA", "#C7D2FE"),
+    }
+    bg, fg, br = palette.get(kind, palette["info"])
+    return (
+        f"<span style='display:inline-flex;align-items:center;gap:5px;padding:3px 10px;"
+        f"border-radius:999px;font-size:12px;font-weight:600;background:{bg};color:{fg};"
+        f"border:1px solid {br};'>● {label}</span>"
+    )
+
+
+def _render_copy_button(text: str, label: str = "Copy WhatsApp Summary") -> None:
+    escaped = json.dumps(text)
+    components.html(
+        f"""
+        <button id="tnCopyBtn" style="
+            width:100%; background:#0F2942; color:#FFFFFF; border:none; border-radius:8px;
+            padding:10px 14px; font-size:13.5px; font-weight:600; cursor:pointer;
+            font-family:Inter,system-ui,sans-serif;"
+            onclick='navigator.clipboard.writeText({escaped}).then(() => {{
+                const b = document.getElementById("tnCopyBtn");
+                const prev = b.innerText;
+                b.innerText = "✓ Copied to Clipboard";
+                b.style.background = "#0D9488";
+                setTimeout(() => {{ b.innerText = prev; b.style.background = "#0F2942"; }}, 1800);
+            }})'>{label}</button>
+        """,
+        height=46,
+    )
+
+
 st.markdown(
     """
 <style>
-    .stApp { background: radial-gradient(circle at top left, #0E2923 0%, #071714 65%); color: #EAF4F1; }
-    section[data-testid="stSidebar"] { background-color: #091D19; border-right: 1px solid #173B33; }
-    .block-container { padding-top: 1.4rem; padding-bottom: 2rem; }
-    .kpi-card { background: #0B211C; border: 1.5px solid #1C473D; border-radius: 14px; padding: 14px 16px; min-height: 105px; }
-    .kpi-green { border-color: #2E7D32; }
-    .kpi-gold { border-color: #C99A2E; }
-    .kpi-title { font-size: 0.85rem; color: #B7CEC8; margin-bottom: 6px; }
-    .kpi-value { font-size: 2rem; font-weight: 700; color: #FFFFFF; line-height: 1.1; }
-    .cal-box { background: #0A1F1A; border: 1.5px solid #1B4239; border-radius: 14px; padding: 12px 14px; font-size: 0.78rem; }
-    .user-meta { text-align: right; font-size: 0.82rem; color: #9EB8B1; margin-top: 4px; }
-    .role-badge-admin { display: inline-block; background: #1B4332; color: #95D5B2; border: 1px solid #40916C; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
-    .role-badge-viewer { display: inline-block; background: #1E293B; color: #CBD5E1; border: 1px solid #475569; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
-    div.stDownloadButton > button { background-color: #FFFFFF !important; color: #081A16 !important; font-weight: 600 !important; border-radius: 8px !important; border: none !important; }
+    :root { color-scheme: light; }
+    .stApp, [data-testid="stAppViewContainer"] { background: #F4F7FA !important; color: #0F172A !important; }
+    [data-testid="stHeader"] { background: transparent !important; height: 0 !important; }
+    section[data-testid="stSidebar"] { background: #FFFFFF !important; border-right: 1px solid #E2E8F0 !important; }
+    section[data-testid="stSidebar"] * { color: #0F172A !important; }
+    .block-container { padding-top: 0 !important; padding-bottom: 2.5rem; max-width: 1380px; }
+
+    /* Unified Topbar */
+    .tn-topbar {
+        background: #0F2942; color: #FFFFFF; padding: 14px 28px;
+        margin: 0 -4rem 24px -4rem; display: flex; align-items: center; justify-content: space-between;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+    }
+    .tn-brand { display: flex; align-items: center; gap: 12px; }
+    .tn-brand-title { font-size: 18px; font-weight: 700; color: #FFFFFF; line-height: 1.15; }
+    .tn-brand-sub { font-size: 10px; letter-spacing: 0.14em; color: #94A3B8; text-transform: uppercase; }
+    .tn-avatar {
+        width: 32px; height: 32px; border-radius: 999px; background: #0D9488;
+        color: #FFFFFF; font-weight: 700; font-size: 13px; display: inline-flex;
+        align-items: center; justify-content: center; margin-left: 10px;
+    }
+
+    /* Typography */
+    .tn-kicker { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: #0D9488; text-transform: uppercase; }
+    .tn-h1 { font-size: 28px; font-weight: 800; color: #0F172A; margin: 2px 0 4px 0; }
+    .tn-sub { font-size: 13.5px; color: #64748B; margin-bottom: 18px; }
+
+    /* KPI Grid */
+    .kpi-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; margin-bottom: 20px; }
+    @media (max-width: 1100px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .kpi-card {
+        background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 12px;
+        padding: 16px 18px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    .kpi-top { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; color: #475569; font-weight: 600; }
+    .kpi-icon { width: 28px; height: 28px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; }
+    .kpi-num { font-size: 30px; font-weight: 800; color: #0F172A; margin: 8px 0 4px 0; line-height: 1; }
+    .kpi-hint { font-size: 11.5px; color: #94A3B8; }
+
+    /* Streamlit native containers & cards */
+    [data-testid="stVerticalBlockBorderWrapper"] {
+        background: #FFFFFF !important; border: 1px solid #E2E8F0 !important;
+        border-radius: 12px !important; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04) !important;
+    }
+    .stTextInput input, .stSelectbox div[data-baseweb="select"] > div {
+        background: #FFFFFF !important; color: #0F172A !important; border-color: #CBD5E1 !important; border-radius: 8px !important;
+    }
+    .stTabs [data-baseweb="tab-list"] { gap: 8px; border-bottom: 1px solid #E2E8F0 !important; }
+    .stTabs [data-baseweb="tab"] {
+        background: transparent !important; color: #64748B !important; font-weight: 600 !important; border-radius: 8px 8px 0 0 !important;
+    }
+    .stTabs [aria-selected="true"] { color: #0F2942 !important; border-bottom: 2px solid #0D9488 !important; }
+
+    /* Radio pills for filter bar */
+    div[role="radiogroup"] { gap: 6px; flex-wrap: wrap; margin: 10px 0 14px 0; }
+    div[role="radiogroup"] label {
+        background: #F8FAFC !important; border: 1px solid #E2E8F0 !important; color: #334155 !important;
+        padding: 4px 12px !important; border-radius: 999px !important; font-size: 12.5px !important; font-weight: 600 !important;
+    }
+    div[role="radiogroup"] label[data-checked="true"] {
+        background: #0F2942 !important; border-color: #0F2942 !important; color: #FFFFFF !important;
+    }
+
+    /* Table & summary */
+    .tn-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    .tn-table th {
+        text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
+        color: #64748B; border-bottom: 1px solid #E2E8F0; padding: 10px 12px; background: #F8FAFC;
+    }
+    .tn-table td { padding: 12px; border-bottom: 1px solid #F1F5F9; color: #0F172A; vertical-align: middle; }
+    .tn-table tr:hover td { background: #F8FAFC; }
+    .tn-summary-box {
+        background: #F8FAFC; border: 1px solid #E2E8F0; border-left: 3px solid #0D9488;
+        border-radius: 10px; padding: 14px 16px; font-size: 13px; color: #334155;
+        white-space: pre-wrap; line-height: 1.55; margin-bottom: 12px;
+    }
+    .stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] {
+        background: #0F2942 !important; color: #FFFFFF !important; border: none !important; border-radius: 8px !important; font-weight: 600 !important;
+    }
+    .stDownloadButton > button {
+        background: #FFFFFF !important; color: #0F2942 !important; border: 1px solid #CBD5E1 !important; border-radius: 8px !important; font-weight: 600 !important;
+    }
 </style>
 """,
     unsafe_allow_html=True,
@@ -370,270 +343,245 @@ st.markdown(
 if "authenticated" not in st.session_state:
     _reset_auth_state()
 
+avatar_letter = (st.session_state.get("username") or "A")[:1].upper()
+right_status = f"Logged in: {st.session_state.username}" if st.session_state.get("authenticated") else "Attendance Management"
 
-def render_calendar_widget(focus_date: date):
-    cal = calendar.Calendar(firstweekday=6)
-    month_days = cal.monthdayscalendar(focus_date.year, focus_date.month)
-    month_label = focus_date.strftime("%b %d, %Y")
-    rows_html = ""
-    for week in month_days:
-        cells = ""
-        for day_num in week:
-            if day_num == 0:
-                cells += "<td style='padding:3px;color:#3B5B53;text-align:center;'>·</td>"
-            elif day_num == focus_date.day:
-                cells += f"<td style='padding:3px;background:#2E7D32;color:#FFFFFF;border-radius:5px;font-weight:700;text-align:center;'>{day_num}</td>"
-            else:
-                cells += f"<td style='padding:3px;color:#D4E6E1;text-align:center;'>{day_num}</td>"
-        rows_html += f"<tr>{cells}</tr>"
-    st.markdown(
-        f"""<div class="cal-box"><div style="display:flex;justify-content:space-between;font-weight:600;margin-bottom:6px;">
-        <span>&lt;</span><span>{month_label}</span><span>&gt;</span></div>
-        <table style="width:100%;border-collapse:collapse;"><thead><tr style="color:#85A39B;">
-        <th>Su</th><th>Mo</th><th>Tu</th><th>We</th><th>Th</th><th>Fr</th><th>Sa</th></tr></thead>
-        <tbody>{rows_html}</tbody></table></div>""",
-        unsafe_allow_html=True,
-    )
+st.markdown(
+    f"""
+<div class="tn-topbar">
+  <div class="tn-brand">
+    <div style="width:36px;height:36px;border-radius:8px;background:#0D9488;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:18px;">✳</div>
+    <div>
+      <div class="tn-brand-title">TechNaka</div>
+      <div class="tn-brand-sub">Solar Solutions · People Operations</div>
+    </div>
+  </div>
+  <div style="display:flex;align-items:center;font-size:13px;color:#CBD5E1;">
+    <span>{right_status}</span>
+    <span class="tn-avatar">{avatar_letter}</span>
+  </div>
+</div>
+""",
+    unsafe_allow_html=True,
+)
 
-
+# ── LOGIN / REGISTER / FORGOT PASSWORD ────────────────────────────────────────
 if not st.session_state.authenticated or not st.session_state.username:
     _, mid, _ = st.columns([1, 1.15, 1])
     with mid:
         with st.container(border=True):
-            if os.path.exists(LOGO_PATH):
-                st.image(LOGO_PATH, width=140)
-            st.markdown("### TechNaka Attendance Analyzer")
-            st.caption("View-only accounts can register or reset passwords here. Admin accounts are managed by admins.")
+            hdr_l, hdr_r = st.columns([1.4, 5.6])
+            with hdr_l:
+                if os.path.exists(LOGO_PATH):
+                    st.image(LOGO_PATH, width=68)
+            with hdr_r:
+                st.markdown("<div class='tn-kicker'>People Operations Portal</div>", unsafe_allow_html=True)
+                st.markdown("<h3 style='margin:2px 0 0 0;color:#0F172A;'>TechNaka Attendance</h3>", unsafe_allow_html=True)
+                st.caption("Sign in to access daily attendance, reviews, and exports.")
 
-        tab_login, tab_register, tab_forgot = st.tabs(["Login", "Create View Account", "Forgot Password"])
-        with tab_login:
-            with st.form("login_form"):
-                login_user = st.text_input("Username / Admin ID")
-                login_pass = st.text_input("Password", type="password")
-                if st.form_submit_button("Login", use_container_width=True):
-                    ok, user_info = auth.authenticate_user(login_user, login_pass)
-                    if ok and user_info:
-                        st.session_state.authenticated = True
-                        st.session_state.username = user_info["username"]
-                        st.session_state.role = user_info["role"]
-                        st.session_state.employee_name = user_info.get("employee_name", "")
-                        st.rerun()
-                    else:
-                        st.error("Invalid username or password.")
-
-        with tab_register:
-            with st.form("register_form"):
-                new_user = st.text_input("Choose Viewer Username")
-                new_pass = st.text_input("Choose Password (min 6 chars)", type="password")
-                emp_display_name = st.text_input("Employee Name (optional, for password recovery)")
-                if st.form_submit_button("Create View Account", use_container_width=True):
-                    ok, msg = auth.register_viewer_user(new_user, new_pass, employee_name=emp_display_name)
-                    (st.success if ok else st.error)(msg)
-
-        with tab_forgot:
-            with st.form("forgot_password_form"):
-                fp_user = st.text_input("Viewer Username")
-                fp_verify = st.text_input("Registered Employee Name (or Recovery Key)")
-                fp_new_pass = st.text_input("New Password (min 6 chars)", type="password")
-                if st.form_submit_button("Reset Viewer Password", use_container_width=True):
-                    ok, msg = auth.reset_viewer_password(fp_user, fp_verify, fp_new_pass)
-                    (st.success if ok else st.error)(msg)
-
-else:
-    current_user = st.session_state.username
-    current_role = st.session_state.role
-    is_admin = current_role == "admin"
-
-    os.makedirs(SHARED_DATA_DIR, exist_ok=True)
-    data_workspace = SHARED_DATA_DIR
-    user_workspace = auth.get_user_workspace(current_user)
-
-    private_emp_path = os.path.join(data_workspace, "employees.csv")
-    uploaded_zip_path = os.path.join(data_workspace, SHARED_ZIP_FILENAME)
-    user_zip_path = os.path.join(user_workspace, SHARED_ZIP_FILENAME)
-    reviewed_path = os.path.join(data_workspace, REVIEWED_FILE)
-    att_req_path = os.path.join(data_workspace, ATTENDANCE_REQUESTS_FILE)
-    leave_req_path = os.path.join(data_workspace, LEAVE_REQUESTS_FILE)
-    leave_docs_path = os.path.join(data_workspace, LEAVE_DOCS_DIR)
-    os.makedirs(leave_docs_path, exist_ok=True)
-
-    reviewed_map = _load_json_dict(reviewed_path)
-    attendance_requests = _load_json_list(att_req_path)
-    leave_requests = _load_json_list(leave_req_path)
-    approved_leave_lookup = _build_approved_leave_lookup(leave_requests)
-
-    with st.sidebar:
-        badge_cls = "role-badge-admin" if is_admin else "role-badge-viewer"
-        badge_txt = "ADMIN ACCESS" if is_admin else "VIEW-ONLY ACCESS"
-        st.markdown(f"<span class='{badge_cls}'>{badge_txt}</span>", unsafe_allow_html=True)
-        st.markdown("<br>", unsafe_allow_html=True)
-
-        if is_admin:
-            st.markdown("### Upload Employees (.csv)")
-            emp_upload = st.file_uploader("Upload Employees (.csv)", type=["csv"], key="emp_csv", label_visibility="collapsed")
-            if emp_upload is not None:
-                with open(private_emp_path, "wb") as f:
-                    f.write(emp_upload.getbuffer())
-                st.success("Saved to workspace")
-
-            st.markdown("---")
-            st.markdown("### Upload Attendance (.zip)")
-            zip_file_input = st.file_uploader("Upload Attendance (.zip)", type=["zip"], key="att_zip", label_visibility="collapsed")
-            if zip_file_input is not None and zip_file_input.size <= MAX_ZIP_MB * 1024 * 1024:
-                zip_bytes = zip_file_input.getbuffer().tobytes()
-                with open(uploaded_zip_path, "wb") as f:
-                    f.write(zip_bytes)
-                with open(user_zip_path, "wb") as uf:
-                    uf.write(zip_bytes)
-                synced_ok, sync_msg = _sync_zip_to_github(zip_bytes, current_user)
-                (st.success if synced_ok else st.info)(sync_msg)
-
-            st.markdown("---")
-            with st.expander("Admin Account Management", expanded=False):
-                with st.form("create_admin_form"):
-                    adm_id_input = st.text_input("New Admin ID (must include 'admin')")
-                    adm_pass_input = st.text_input("Admin Password (min 6 chars)", type="password")
-                    adm_label_input = st.text_input("Display Name")
-                    if st.form_submit_button("Create Admin ID", use_container_width=True):
-                        ok, msg = auth.create_admin_account(current_role, adm_id_input, adm_pass_input, employee_name=adm_label_input)
-                        (st.success if ok else st.error)(msg)
-                        if ok:
+            tab_login, tab_register, tab_forgot = st.tabs(["Login", "Create View Account", "Forgot Password"])
+            with tab_login:
+                with st.form("login_form"):
+                    login_user = st.text_input("Username / Admin ID")
+                    login_pass = st.text_input("Password", type="password")
+                    if st.form_submit_button("Login", type="primary", use_container_width=True):
+                        ok, user_info = auth.authenticate_user(login_user, login_pass)
+                        if ok and user_info:
+                            st.session_state.authenticated = True
+                            st.session_state.username = user_info["username"]
+                            st.session_state.role = user_info["role"]
+                            st.session_state.employee_name = user_info.get("employee_name", "")
                             st.rerun()
-
-                current_admins = auth.list_admin_usernames()
-                with st.form("reset_admin_pass_form"):
-                    target_adm = st.selectbox("Select Admin Account", options=current_admins)
-                    new_adm_pass = st.text_input("New Admin Password (min 6 chars)", type="password")
-                    if st.form_submit_button("Reset Admin Password", use_container_width=True):
-                        ok, msg = auth.admin_reset_admin_password(current_role, target_adm, new_adm_pass)
+                        else:
+                            st.error("Invalid username or password.")
+            with tab_register:
+                with st.form("register_form"):
+                    new_user = st.text_input("Choose Viewer Username")
+                    new_pass = st.text_input("Choose Password (min 6 chars)", type="password")
+                    emp_display_name = st.text_input("Employee Name (optional)")
+                    if st.form_submit_button("Create View Account", type="primary", use_container_width=True):
+                        ok, msg = auth.register_viewer_user(new_user, new_pass, employee_name=emp_display_name)
                         (st.success if ok else st.error)(msg)
+            with tab_forgot:
+                with st.form("forgot_password_form"):
+                    fp_user = st.text_input("Viewer Username")
+                    fp_verify = st.text_input("Registered Employee Name (or Recovery Key)")
+                    fp_new_pass = st.text_input("New Password (min 6 chars)", type="password")
+                    if st.form_submit_button("Reset Viewer Password", type="primary", use_container_width=True):
+                        ok, msg = auth.reset_viewer_password(fp_user, fp_verify, fp_new_pass)
+                        (st.success if ok else st.error)(msg)
+    st.stop()
+
+# ── AUTHENTICATED WORKSPACE ───────────────────────────────────────────────────
+current_user = st.session_state.username
+current_role = st.session_state.role
+is_admin = current_role == "admin"
+
+os.makedirs(SHARED_DATA_DIR, exist_ok=True)
+data_workspace = SHARED_DATA_DIR
+user_workspace = auth.get_user_workspace(current_user)
+
+private_emp_path = os.path.join(data_workspace, "employees.csv")
+uploaded_zip_path = os.path.join(data_workspace, SHARED_ZIP_FILENAME)
+user_zip_path = os.path.join(user_workspace, SHARED_ZIP_FILENAME)
+reviewed_path = os.path.join(data_workspace, REVIEWED_FILE)
+att_req_path = os.path.join(data_workspace, ATTENDANCE_REQUESTS_FILE)
+leave_req_path = os.path.join(data_workspace, LEAVE_REQUESTS_FILE)
+
+reviewed_map = _load_json_dict(reviewed_path)
+attendance_requests = _load_json_list(att_req_path)
+leave_requests = _load_json_list(leave_req_path)
+approved_leave_lookup = _build_approved_leave_lookup(leave_requests)
+
+with st.sidebar:
+    st.markdown(f"**{current_user}** · `{current_role.upper()}`")
+    if st.button("Logout", use_container_width=True):
+        _reset_auth_state()
+        st.rerun()
+    if is_admin:
+        st.markdown("---")
+        emp_upload = st.file_uploader("Upload Employees (.csv)", type=["csv"], key="emp_csv")
+        if emp_upload is not None:
+            with open(private_emp_path, "wb") as f:
+                f.write(emp_upload.getbuffer())
+            st.success("Saved employees.csv")
+        zip_file_input = st.file_uploader("Upload Attendance (.zip)", type=["zip"], key="att_zip")
+        if zip_file_input is not None and zip_file_input.size <= MAX_ZIP_MB * 1024 * 1024:
+            zip_bytes = zip_file_input.getbuffer().tobytes()
+            with open(uploaded_zip_path, "wb") as f:
+                f.write(zip_bytes)
+            with open(user_zip_path, "wb") as uf:
+                uf.write(zip_bytes)
+            ok_sync, msg_sync = _sync_zip_to_github(zip_bytes, current_user)
+            (st.success if ok_sync else st.info)(msg_sync)
+
+uploaded_zip = _resolve_active_zip(user_zip_path, uploaded_zip_path)
+attendance_df = pd.DataFrame()
+if uploaded_zip and os.path.exists(uploaded_zip):
+    zip_stat = os.stat(uploaded_zip)
+    emp_mtime = os.path.getmtime(private_emp_path) if os.path.exists(private_emp_path) else 0.0
+    raw_att_df, parse_err = _load_parsed_attendance_cached(uploaded_zip, zip_stat.st_mtime, zip_stat.st_size, emp_mtime, data_workspace)
+    if parse_err:
+        st.warning(parse_err)
+    elif not raw_att_df.empty:
+        attendance_df = raw_att_df.copy()
+        normalized_reviewed = {
+            f"{k.split('|', 1)[0].strip()}|{_normalize_emp_key(k.split('|', 1)[1])}": v
+            for k, v in reviewed_map.items() if "|" in k
+        }
+        open_req_keys = {
+            f"{str(r.get('date')).strip()}|{_normalize_emp_key(str(r.get('employee')))}"
+            for r in attendance_requests if r.get("status") == "Pending"
+        }
+
+        def _apply_status(row):
+            key = f"{str(row['Date']).strip()}|{_normalize_emp_key(str(row['Employee']))}"
+            if key in normalized_reviewed:
+                entry = normalized_reviewed[key]
+                return pd.Series(["Reviewed", entry.get("reviewed_by", "Admin") if isinstance(entry, dict) else "Admin"])
+            if key in open_req_keys:
+                return pd.Series(["Pending review", ""])
+            return pd.Series([row.get("Status", "Present"), ""])
+
+        attendance_df[["Status", "Reviewed By"]] = attendance_df.apply(_apply_status, axis=1)
+        attendance_df = _apply_approved_leaves_to_df(attendance_df, approved_leave_lookup)
+
+head_l, head_r = st.columns([7.5, 2.5])
+with head_l:
+    st.markdown("<div class='tn-kicker'>HR / Daily Tracking</div>", unsafe_allow_html=True)
+    st.markdown("<div class='tn-h1'>Daily Attendance Dashboard</div>", unsafe_allow_html=True)
+    st.markdown("<div class='tn-sub'>Track check-ins, verify attendance and share daily reports.</div>", unsafe_allow_html=True)
+
+dates = sorted(attendance_df["Date"].astype(str).unique(), reverse=True) if not attendance_df.empty and "Date" in attendance_df.columns else [date.today().isoformat()]
+with head_r:
+    st.caption("SELECT DATE")
+    selected_date = st.selectbox("Select Date", dates, label_visibility="collapsed")
+
+day_df = attendance_df[attendance_df["Date"].astype(str) == str(selected_date)].copy() if not attendance_df.empty else pd.DataFrame()
+total_cnt = len(day_df)
+on_time_cnt = int(day_df["Status"].isin(["Present", "Reviewed", "Approved Leave", "Half Day"]).sum()) if not day_df.empty else 0
+late_cnt = int((day_df["Status"] == "Late").sum()) if not day_df.empty else 0
+pending_cnt = int((day_df["Status"] == "Pending review").sum()) if not day_df.empty else 0
+evidence_cnt = int(day_df["Has Media"].astype(bool).sum()) if (not day_df.empty and "Has Media" in day_df.columns) else 0
+
+st.markdown(
+    f"""
+<div class="kpi-grid">
+  <div class="kpi-card"><div class="kpi-top"><span>Recorded check-ins</span><span class="kpi-icon" style="background:#EFF6FF;color:#2563EB;">☰</span></div><div class="kpi-num">{total_cnt}</div><div class="kpi-hint">Records for selected date</div></div>
+  <div class="kpi-card"><div class="kpi-top"><span>On time</span><span class="kpi-icon" style="background:#ECFDF5;color:#059669;">✓</span></div><div class="kpi-num">{on_time_cnt}</div><div class="kpi-hint">Illustrative 9 AM cutoff</div></div>
+  <div class="kpi-card"><div class="kpi-top"><span>Late</span><span class="kpi-icon" style="background:#FFFBEB;color:#D97706;">◔</span></div><div class="kpi-num">{late_cnt}</div><div class="kpi-hint">After scheduled start</div></div>
+  <div class="kpi-card"><div class="kpi-top"><span>Pending review</span><span class="kpi-icon" style="background:#EEF2FF;color:#4F46E5;">!</span></div><div class="kpi-num">{pending_cnt}</div><div class="kpi-hint">Evidence needs review</div></div>
+  <div class="kpi-card"><div class="kpi-top"><span>Evidence verified</span><span class="kpi-icon" style="background:#ECFDF5;color:#059669;">✓</span></div><div class="kpi-num">{evidence_cnt}</div><div class="kpi-hint">Selfie / geotag available</div></div>
+</div>
+""",
+    unsafe_allow_html=True,
+)
+
+left_col, right_col = st.columns([6.6, 3.4], gap="medium")
+
+with left_col:
+    with st.container(border=True):
+        t_l, t_r = st.columns([7, 3])
+        with t_l:
+            st.markdown(f"**Employee Attendance**  \n<span style='color:#64748B;font-size:12.5px;'>{selected_date} · {total_cnt} check-ins</span>", unsafe_allow_html=True)
+        with t_r:
+            if not day_df.empty:
+                st.download_button("↓ Export CSV", data=day_df.to_csv(index=False).encode("utf-8"), file_name=f"attendance_{selected_date}.csv", mime="text/csv", use_container_width=True)
+
+        filter_choice = st.radio("Filter", ["All", "On time", "Late", "Pending review"], horizontal=True, label_visibility="collapsed")
+
+        if day_df.empty:
+            st.info("No check-ins recorded for this date.")
         else:
-            st.info("You have 24/7 view-only access to all published attendance records.")
+            view_df = day_df.copy()
+            if filter_choice == "On time":
+                view_df = view_df[view_df["Status"].isin(["Present", "Reviewed", "Approved Leave", "Half Day"])]
+            elif filter_choice == "Late":
+                view_df = view_df[view_df["Status"] == "Late"]
+            elif filter_choice == "Pending review":
+                view_df = view_df[view_df["Status"] == "Pending review"]
 
-    uploaded_zip = _resolve_active_zip(user_zip_path, uploaded_zip_path)
+            rows_html = []
+            for _, r in view_df.iterrows():
+                emp = str(r.get("Employee", ""))
+                tm = str(r.get("Time", "—"))
+                st_val = str(r.get("Status", "Present"))
+                has_media = bool(r.get("Has Media", False)) if "Has Media" in r else False
+                punct_pill = _pill_html("Late", "warn") if st_val == "Late" else _pill_html("On time", "ok")
+                ev_pill = _pill_html("Verified", "ok") if has_media else _pill_html("Missing", "bad")
+                rev_pill = _pill_html("Pending", "info") if st_val == "Pending review" else _pill_html(st_val, "ok")
+                rows_html.append(f"<tr><td><input type='checkbox'/></td><td><b>{emp}</b></td><td>{tm}</td><td>{punct_pill}</td><td>{ev_pill}</td><td>{rev_pill}</td></tr>")
+            st.markdown(
+                f"<table class='tn-table'><thead><tr><th></th><th>Employee</th><th>Check-in</th><th>Punctuality</th><th>Selfie / Geotag</th><th>Review Status</th></tr></thead><tbody>{''.join(rows_html)}</tbody></table>",
+                unsafe_allow_html=True,
+            )
 
-    h_logo, h_title, h_right = st.columns([1.3, 6.2, 2.5])
-    with h_logo:
-        if os.path.exists(LOGO_PATH):
-            st.image(LOGO_PATH, use_container_width=True)
-    with h_title:
-        workspace_label = "(Admin Workspace)" if is_admin else "(All Attendance View-Only)"
-        st.markdown(f"<h1 style='margin:0;font-size:2rem;'>TechNaka Attendance Analyzer<br><span style='font-size:1.55rem;font-weight:600;'>{workspace_label}</span></h1>", unsafe_allow_html=True)
-    with h_right:
-        _, btn_col = st.columns([1, 1.3])
-        with btn_col:
-            if st.button("↪ Logout", use_container_width=True):
-                _reset_auth_state()
-                st.rerun()
-        st.markdown(f"<div class='user-meta'>Logged in as: <b>{current_user}</b> ({current_role})</div>", unsafe_allow_html=True)
-
-    cal_focus_date = date.today()
-    attendance_df = pd.DataFrame()
-    daily_report = pd.DataFrame()
-    selected_date = None
-
-    if uploaded_zip and os.path.exists(uploaded_zip):
-        zip_stat = os.stat(uploaded_zip)
-        emp_mtime = os.path.getmtime(private_emp_path) if os.path.exists(private_emp_path) else 0.0
-        raw_att_df, parse_err = _load_parsed_attendance_cached(uploaded_zip, zip_stat.st_mtime, zip_stat.st_size, emp_mtime, data_workspace)
-        if parse_err:
-            st.warning(parse_err)
-        elif not raw_att_df.empty:
-            attendance_df = raw_att_df.copy()
-            normalized_reviewed = {
-                f"{k.split('|', 1)[0].strip()}|{_normalize_emp_key(k.split('|', 1)[1])}": v
-                for k, v in reviewed_map.items() if "|" in k
-            }
-            open_req_keys = {
-                f"{str(r.get('date')).strip()}|{_normalize_emp_key(str(r.get('employee')))}"
-                for r in attendance_requests if r.get("status") == "Pending"
-            }
-
-            def _apply_status_and_reviewer(row):
-                norm_key = f"{str(row['Date']).strip()}|{_normalize_emp_key(str(row['Employee']))}"
-                entry = normalized_reviewed.get(norm_key)
-                if entry:
-                    return pd.Series(["Reviewed", entry.get("reviewed_by", "Admin") if isinstance(entry, dict) else "Admin"])
-                if norm_key in open_req_keys:
-                    return pd.Series(["Pending review", ""])
-                return pd.Series([row.get("Status", "Present"), ""])
-
-            attendance_df[["Status", "Reviewed By"]] = attendance_df.apply(_apply_status_and_reviewer, axis=1)
-            attendance_df = _apply_approved_leaves_to_df(attendance_df, approved_leave_lookup)
-
-    if not attendance_df.empty and "Date" in attendance_df.columns:
-        attendance_df["Date"] = attendance_df["Date"].astype(str).str.strip()
-        attendance_df["Month"] = pd.to_datetime(attendance_df["Date"], errors="coerce").dt.to_period("M").astype(str)
-        try:
-            cal_focus_date = date.fromisoformat(sorted(attendance_df["Date"].unique(), reverse=True)[0])
-        except ValueError:
-            cal_focus_date = date.today()
-
-    k1, k2, k3, k4, kcal = st.columns([1.4, 1.4, 1.4, 1.4, 2.2])
-    with k1:
-        st.markdown(f"<div class='kpi-card kpi-green'><div class='kpi-title'>Total Active Staff</div><div class='kpi-value'>{0 if attendance_df.empty else attendance_df['Employee'].nunique()}</div></div>", unsafe_allow_html=True)
-    with k2:
-        p_val = 0 if attendance_df.empty else int(attendance_df["Status"].isin(["Present", "Reviewed", "Approved Leave", "Half Day"]).sum())
-        st.markdown(f"<div class='kpi-card kpi-green'><div class='kpi-title'>Present / Approved</div><div class='kpi-value'>{p_val}</div></div>", unsafe_allow_html=True)
-    with k3:
-        l_val = 0 if attendance_df.empty else int((attendance_df["Status"] == "Late").sum())
-        st.markdown(f"<div class='kpi-card kpi-gold'><div class='kpi-title'>Late</div><div class='kpi-value'>{l_val}</div></div>", unsafe_allow_html=True)
-    with k4:
-        pend_val = 0 if attendance_df.empty else int((attendance_df["Status"] == "Pending review").sum())
-        st.markdown(f"<div class='kpi-card'><div class='kpi-title'>Pending Review</div><div class='kpi-value'>{pend_val}</div></div>", unsafe_allow_html=True)
-    with kcal:
-        render_calendar_widget(cal_focus_date)
-
-    main_left, main_right = st.columns([6.3, 3.7])
-    with main_left:
-        with st.container(border=True):
-            if not attendance_df.empty:
-                dates = sorted(attendance_df["Date"].unique(), reverse=True)
-                selected_date = st.selectbox("Date-picker", dates, key="selected_date_box")
-                daily_report = attendance_df[attendance_df["Date"] == selected_date].reset_index(drop=True)
-                daily_report.index = daily_report.index + 1
-                display_df = daily_report.drop(columns=["Timestamp", "Month"], errors="ignore").copy()
-                display_df.insert(0, "S.No", display_df.index)
-                st.dataframe(display_df, use_container_width=True, hide_index=True)
-            else:
-                st.info("Upload your WhatsApp Attendance (.zip) file from the sidebar to view daily records." if is_admin else "No attendance data uploaded yet.")
-
-    with main_right:
-        with st.container(border=True):
-            st.markdown("### Daily Shareable Summary")
-            if not daily_report.empty and selected_date is not None:
-                st.text_area("WhatsApp Report", generate_shareable_report(daily_report, selected_date), height=195, label_visibility="collapsed", disabled=not is_admin)
-            else:
-                st.text_area("WhatsApp Report", "No daily report generated yet.", height=195, label_visibility="collapsed", disabled=True)
-
-        with st.container(border=True):
-            st.markdown("### Export Actions")
-            if not daily_report.empty and selected_date is not None:
-                csv_data = daily_report.drop(columns=["Timestamp", "Month"], errors="ignore").to_csv(index=False).encode("utf-8")
-                st.download_button("⬇  Download CSV", data=csv_data, file_name=f"{current_user}_attendance_{selected_date}.csv", mime="text/csv", use_container_width=True)
-            else:
-                st.button("⬇  Download CSV", disabled=True, use_container_width=True)
+with right_col:
+    with st.container(border=True):
+        st.markdown("**Daily Shareable Summary**  \n<span style='color:#64748B;font-size:12.5px;'>Ready to share with management</span>", unsafe_allow_html=True)
+        summary_text = generate_shareable_report(day_df, selected_date) if not day_df.empty else f"ATTENDANCE REPORT | {selected_date}\nNo records available."
+        st.markdown(f"<div class='tn-summary-box'>{summary_text}</div>", unsafe_allow_html=True)
+        _render_copy_button(summary_text)
 
     with st.container(border=True):
-        st.header("📝 Attendance Review & Leave Requests")
-        req_tab_att, req_tab_leave = st.tabs(["Attendance Review Requests", "Half-Day / Multi-Day Leave Requests"])
-        with req_tab_att:
-            visible = _filter_request_rows(
-                attendance_requests if is_admin else [r for r in attendance_requests if r.get("submitted_by") == current_user],
-                "All",
-                "",
-            )
-            if visible:
-                st.dataframe(pd.DataFrame(visible), use_container_width=True, hide_index=True)
-            else:
-                st.info("No requests.")
-        with req_tab_leave:
-            visible_l = _filter_request_rows(
-                leave_requests if is_admin else [r for r in leave_requests if r.get("submitted_by") == current_user],
-                "All",
-                "",
-            )
-            if visible_l:
-                st.dataframe(pd.DataFrame(visible_l), use_container_width=True, hide_index=True)
-            else:
-                st.info("No leave requests.")
+        st.markdown("**Export Reports**")
+        if not day_df.empty:
+            st.download_button("Download Daily CSV", data=day_df.to_csv(index=False).encode("utf-8"), file_name=f"report_{selected_date}.csv", mime="text/csv", use_container_width=True)
+        else:
+            st.button("Download Daily CSV", disabled=True, use_container_width=True)
+
+with st.container(border=True):
+    st.markdown("**Attendance Review & Leave Requests**")
+    tab_att, tab_lv = st.tabs(["Attendance Review Requests", "Half-Day / Multi-Day Leave Requests"])
+    with tab_att:
+        vis_a = attendance_requests if is_admin else [r for r in attendance_requests if r.get("submitted_by") == current_user]
+        if vis_a:
+            st.dataframe(pd.DataFrame(vis_a[-MAX_REQUEST_ROWS:]), use_container_width=True, hide_index=True)
+        else:
+            st.info("No requests.")
+    with tab_lv:
+        vis_l = leave_requests if is_admin else [r for r in leave_requests if r.get("submitted_by") == current_user]
+        if vis_l:
+            st.dataframe(pd.DataFrame(vis_l[-MAX_REQUEST_ROWS:]), use_container_width=True, hide_index=True)
+        else:
+            st.info("No leave requests.")
