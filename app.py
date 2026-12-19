@@ -618,8 +618,22 @@ else:
         st.header("📝 Attendance Review & Leave Requests")
         req_tab_att, req_tab_leave = st.tabs(["Attendance Review Requests", "Half-Day / Multi-Day Leave Requests"])
         with req_tab_att:
-            visible = _filter_request_rows(attendance_requests if is_admin else [r for r in attendance_requests if r.get("submitted_by") == current_user], "All", "")
-            st.dataframe(pd.DataFrame(visible), use_container_width=True, hide_index=True) if visible else st.info("No requests.")
+            visible = _filter_request_rows(
+                attendance_requests if is_admin else [r for r in attendance_requests if r.get("submitted_by") == current_user],
+                "All",
+                "",
+            )
+            if visible:
+                st.dataframe(pd.DataFrame(visible), use_container_width=True, hide_index=True)
+            else:
+                st.info("No requests.")
         with req_tab_leave:
-            visible_l = _filter_request_rows(leave_requests if is_admin else [r for r in leave_requests if r.get("submitted_by") == current_user], "All", "")
-            st.dataframe(pd.DataFrame(visible_l), use_container_width=True, hide_index=True) if visible_l else st.info("No leave requests.")
+            visible_l = _filter_request_rows(
+                leave_requests if is_admin else [r for r in leave_requests if r.get("submitted_by") == current_user],
+                "All",
+                "",
+            )
+            if visible_l:
+                st.dataframe(pd.DataFrame(visible_l), use_container_width=True, hide_index=True)
+            else:
+                st.info("No leave requests.")
