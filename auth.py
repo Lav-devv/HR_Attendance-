@@ -58,7 +58,6 @@ def _seed_default_admins(users: dict) -> dict:
     updated = dict(users)
     changed = False
 
-    # Ensure no two default admins ever share the same hash
     seen_hashes = set()
     for existing_id, existing_info in updated.items():
         if isinstance(existing_info, dict) and existing_id not in DEFAULT_ADMIN_ACCOUNTS:
