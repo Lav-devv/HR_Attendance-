@@ -33,6 +33,27 @@ def _workspace_key(username: str) -> str:
     return re.sub(r"[^a-z0-9_-]", "_", _sanitize_username(username)) or "default"
 
 
+def get_user_workspace(username: str) -> str:
+    path = os.path.join(WORKSPACES_DIR, _workspace_key(username))
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def delete_user_data(username: str) -> None:
+    path = get_user_workspace(username)
+    if os.path.exists(path):
+        shutil.rmtree(path, ignore_errors=True)
+        os.makedirs(path, exist_ok=True)
+
+
+def _write_user_files(users: dict) -> None:
+    os.makedirs(WORKSPACES_DIR, exist_ok=True)
+    with open(USERS_FILE, "w", encoding="utf-8") as f:
+        json.dump(users, f, indent=2)
+    with open(BACKUP_USERS_FILE, "w", encoding="utf-8") as bf:
+        json.dump(users, bf, indent=2)
+
+
 def _seed_default_admins(users: dict) -> dict:
     updated = dict(users)
     changed = False
@@ -78,14 +99,6 @@ def _seed_default_admins(users: dict) -> dict:
     if changed:
         _write_user_files(updated)
     return updated
-
-
-def _write_user_files(users: dict) -> None:
-    os.makedirs(WORKSPACES_DIR, exist_ok=True)
-    with open(USERS_FILE, "w", encoding="utf-8") as f:
-        json.dump(users, f, indent=2)
-    with open(BACKUP_USERS_FILE, "w", encoding="utf-8") as bf:
-        json.dump(users, bf, indent=2)
 
 
 def _load_users() -> dict:
@@ -253,16 +266,3 @@ def reset_viewer_password(username: str, verification_input: str, new_password: 
     users[clean_user] = user_data
     _save_users(users)
     return True, "Password updated. You can now log in."
-
-
-def get_user_workspace(username: str) -> str:
-    path = os.path.join(WORKSPACES_DIR, _workspace_key(username))
-    os.makedirs(path, exist_ok=True)
-    return path
-
-
-def delete_user_data(username: str) -> None:
-    path = get_user_workspace(username)
-    if os.path.exists(path):
-        shutil.rmtree(path, ignore_errors=True)
-        os.makedirs(path, exist_ok=True)
