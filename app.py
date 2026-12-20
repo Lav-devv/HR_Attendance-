@@ -22,11 +22,13 @@ REVIEWED_FILE = "reviewed_overrides.json"
 ATTENDANCE_REQUESTS_FILE = "attendance_requests.json"
 LEAVE_REQUESTS_FILE = "leave_requests.json"
 SHARED_DATA_DIR = os.path.join("workspaces", "_shared_attendance")
+REQUEST_UPLOADS_DIR = os.path.join(SHARED_DATA_DIR, "request_uploads")
 SHARED_ZIP_FILENAME = "latest_attendance.zip"
 REPO_SHARED_ZIP_PATH = "shared_data/latest_attendance.zip"
 ADMIN_ACCOUNTS_FALLBACK_FILE = os.path.join("workspaces", "_auth_admins.json")
 
 MAX_ZIP_MB = 50
+MAX_PROOF_MB = 15
 MAX_REQUEST_ROWS = 100
 
 st.set_page_config(
@@ -75,6 +77,21 @@ def _save_json_list(path: str, data: list) -> None:
         os.makedirs(folder, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+
+
+def _save_request_proof(uploaded_file, prefix: str) -> str:
+    if uploaded_file is None:
+        return ""
+    if uploaded_file.size > MAX_PROOF_MB * 1024 * 1024:
+        return ""
+    os.makedirs(REQUEST_UPLOADS_DIR, exist_ok=True)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", uploaded_file.name or "proof")
+    stamp = date.today().isoformat()
+    fname = f"{prefix}_{stamp}_{safe_name}"
+    out_path = os.path.join(REQUEST_UPLOADS_DIR, fname)
+    with open(out_path, "wb") as f:
+        f.write(uploaded_file.getbuffer())
+    return fname
 
 
 def _hash_password(password: str) -> str:
@@ -377,6 +394,42 @@ def _pill_html(label: str, kind: str) -> str:
     )
 
 
+def _render_requests_html_table(rows: list[dict], kind: str = "att") -> None:
+    if not rows:
+        st.info("No requests.")
+        return
+    html_rows = []
+    for i, r in enumerate(rows[-MAX_REQUEST_ROWS:], start=1):
+        emp = str(r.get("employee", ""))
+        requester = str(r.get("requested_by_name") or r.get("submitted_by") or "—")
+        status_val = str(r.get("status", "Pending"))
+        reason = str(r.get("reason", ""))
+        proof = str(r.get("attachment", "") or "—")
+        action_by = str(r.get("action_by", "") or "—")
+        kind_pill = "info" if status_val == "Pending" else ("ok" if status_val in ("Reviewed", "Approved") else "bad")
+        if kind == "att":
+            dt_col = str(r.get("date", ""))
+            html_rows.append(
+                f"<tr><td>#{i}</td><td><b>{emp}</b></td><td>{requester}</td><td>{dt_col}</td>"
+                f"<td>{reason}</td><td>{proof}</td><td>{_pill_html(status_val, kind_pill)}</td><td>{action_by}</td></tr>"
+            )
+        else:
+            ltype = str(r.get("leave_type", ""))
+            rng = f"{r.get('start_date', '')} → {r.get('end_date', '')} ({r.get('days', 1)}d)"
+            html_rows.append(
+                f"<tr><td>#{i}</td><td><b>{emp}</b></td><td>{requester}</td><td>{ltype}</td><td>{rng}</td>"
+                f"<td>{reason}</td><td>{proof}</td><td>{_pill_html(status_val, kind_pill)}</td><td>{action_by}</td></tr>"
+            )
+    if kind == "att":
+        headers = "<th>#</th><th>Employee</th><th>Raised By</th><th>Date</th><th>Reason</th><th>Attachment</th><th>Status</th><th>Action By</th>"
+    else:
+        headers = "<th>#</th><th>Employee</th><th>Raised By</th><th>Type</th><th>Dates</th><th>Reason</th><th>Attachment</th><th>Status</th><th>Action By</th>"
+    st.markdown(
+        f"<div style='overflow-x:auto;'><table class='tn-table'><thead><tr>{headers}</tr></thead><tbody>{''.join(html_rows)}</tbody></table></div>",
+        unsafe_allow_html=True,
+    )
+
+
 def _render_copy_button(text: str, label: str = "Copy WhatsApp Summary", key_id: str = "tnCopyBtn") -> None:
     escaped = json.dumps(text)
     components.html(
@@ -482,12 +535,6 @@ st.markdown(
         color: #64748B !important; -webkit-text-fill-color: #64748B !important; opacity: 1 !important;
     }
 
-    [data-testid="stDataFrame"], [data-testid="stDataFrame"] > div,
-    [data-testid="stDataFrame"] iframe, .dvn-scroller {
-        background-color: #FFFFFF !important; color-scheme: light !important;
-        border-radius: 10px !important; border: 1px solid #E2E8F0 !important;
-    }
-
     [data-testid="stFileUploader"], [data-testid="stFileUploaderDropzone"] {
         background-color: #FFFFFF !important; border: 1px dashed #CBD5E1 !important;
         color: #0F172A !important; border-radius: 8px !important;
@@ -585,7 +632,7 @@ st.markdown(
         background: #0F2942 !important; color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important;
         border: none !important; border-radius: 8px !important; font-weight: 600 !important;
     }
-    /* v10-light-html-monthly-bars */
+    /* v11-requester-name-proof-uploads-html-requests */
 </style>
 """,
     unsafe_allow_html=True,
@@ -879,27 +926,16 @@ with main_col:
                 bar_color = "#16A34A" if pct_val >= 75 else ("#D97706" if pct_val >= 40 else "#DC2626")
                 bar_width = max(0.0, min(100.0, pct_val))
                 m_rows_html.append(
-                    f"<tr>"
-                    f"<td><b>{emp_n}</b></td>"
-                    f"<td>{w_days}</td>"
-                    f"<td>{p_cnt}</td>"
-                    f"<td>{l_cnt}</td>"
-                    f"<td>{lv_cnt}</td>"
-                    f"<td>{pend_cnt}</td>"
-                    f"<td>{abs_cnt}</td>"
-                    f"<td style='min-width:170px;'>"
-                    f"<div style='display:flex;align-items:center;gap:8px;'>"
+                    f"<tr><td><b>{emp_n}</b></td><td>{w_days}</td><td>{p_cnt}</td><td>{l_cnt}</td>"
+                    f"<td>{lv_cnt}</td><td>{pend_cnt}</td><td>{abs_cnt}</td>"
+                    f"<td style='min-width:170px;'><div style='display:flex;align-items:center;gap:8px;'>"
                     f"<div style='flex:1;height:8px;background:#E2E8F0;border-radius:999px;overflow:hidden;'>"
-                    f"<div style='width:{bar_width:.1f}%;height:100%;background:{bar_color};border-radius:999px;'></div>"
-                    f"</div>"
+                    f"<div style='width:{bar_width:.1f}%;height:100%;background:{bar_color};border-radius:999px;'></div></div>"
                     f"<span style='font-weight:700;font-size:12.5px;color:#0F172A;min-width:54px;text-align:right;'>{pct_val:.2f}%</span>"
-                    f"</div>"
-                    f"</td>"
-                    f"</tr>"
+                    f"</div></td></tr>"
                 )
             st.markdown(
-                "<div style='overflow-x:auto;'>"
-                "<table class='tn-table'><thead><tr>"
+                "<div style='overflow-x:auto;'><table class='tn-table'><thead><tr>"
                 "<th>Employee</th><th>Total Working Days</th><th>Present</th><th>Late</th>"
                 "<th>Approved Leave</th><th>Pending Review</th><th>Absent</th><th>Attendance %</th>"
                 f"</tr></thead><tbody>{''.join(m_rows_html)}</tbody></table></div>",
@@ -908,13 +944,7 @@ with main_col:
             st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
             c_dl, c_cp = st.columns([3, 7])
             with c_dl:
-                st.download_button(
-                    "% Download Monthly Summary %",
-                    data=monthly_df.to_csv(index=False).encode("utf-8"),
-                    file_name=f"monthly_attendance_{selected_month}.csv",
-                    mime="text/csv",
-                    use_container_width=True,
-                )
+                st.download_button("% Download Monthly Summary %", data=monthly_df.to_csv(index=False).encode("utf-8"), file_name=f"monthly_attendance_{selected_month}.csv", mime="text/csv", use_container_width=True)
             with c_cp:
                 _render_copy_button(monthly_wa, label="Copy Monthly WhatsApp Summary", key_id="tnMonthlyCopyBtn")
             st.markdown("**Monthly WhatsApp Summary**")
@@ -934,13 +964,21 @@ with main_col:
                 with c2:
                     req_date = st.date_input("Date", value=date.fromisoformat(selected_date) if re.match(r"^\d{4}-\d{2}-\d{2}$", str(selected_date)) else date.today())
                 with c3:
+                    req_who = st.text_input("Who is raising this request? (Your Name)", value=default_emp)
+                r_note_col, r_file_col = st.columns([3.5, 2.5])
+                with r_note_col:
                     req_note = st.text_input("Reason / Note (e.g., selfie uploaded in group)")
+                with r_file_col:
+                    req_proof = st.file_uploader("Upload Proof (Image / PDF)", type=["png", "jpg", "jpeg", "pdf"], key="att_req_proof")
                 if st.form_submit_button("Submit Review Request", type="primary"):
+                    saved_proof = _save_request_proof(req_proof, "att")
                     attendance_requests.append(
                         {
                             "employee": req_emp,
+                            "requested_by_name": (req_who or "").strip() or current_user,
                             "date": req_date.isoformat(),
                             "reason": (req_note or "").strip() or "Requested attendance review",
+                            "attachment": saved_proof,
                             "status": "Pending",
                             "submitted_by": current_user,
                             "action_by": "",
@@ -951,31 +989,32 @@ with main_col:
                     st.rerun()
 
             vis_a = attendance_requests if is_admin else [r for r in attendance_requests if r.get("submitted_by") == current_user]
-            if vis_a:
-                st.dataframe(pd.DataFrame(vis_a[-MAX_REQUEST_ROWS:]), use_container_width=True, hide_index=True)
-                if is_admin:
-                    pending_indices = [i for i, r in enumerate(attendance_requests) if r.get("status") == "Pending"]
-                    if pending_indices:
-                        sel_idx = st.selectbox("Select Pending Review Request", pending_indices, format_func=lambda i: f"#{i+1} · {attendance_requests[i].get('employee')} ({attendance_requests[i].get('date')})")
-                        a1, a2 = st.columns(2)
-                        with a1:
-                            if st.button("Mark Reviewed", key="approve_att_req"):
-                                r_item = attendance_requests[sel_idx]
-                                r_item["status"] = "Reviewed"
-                                r_item["action_by"] = current_user
-                                _save_json_list(att_req_path, attendance_requests)
-                                rev_key = f"{r_item.get('date')}|{_normalize_emp_key(str(r_item.get('employee')))}"
-                                reviewed_map[rev_key] = {"reviewed_by": current_user, "date": r_item.get("date")}
-                                _save_json_dict(reviewed_path, reviewed_map)
-                                st.rerun()
-                        with a2:
-                            if st.button("Reject Request", key="reject_att_req"):
-                                attendance_requests[sel_idx]["status"] = "Rejected"
-                                attendance_requests[sel_idx]["action_by"] = current_user
-                                _save_json_list(att_req_path, attendance_requests)
-                                st.rerun()
-            else:
-                st.info("No requests.")
+            _render_requests_html_table(vis_a, kind="att")
+            if vis_a and is_admin:
+                pending_indices = [i for i, r in enumerate(attendance_requests) if r.get("status") == "Pending"]
+                if pending_indices:
+                    sel_idx = st.selectbox(
+                        "Select Pending Review Request",
+                        pending_indices,
+                        format_func=lambda i: f"#{i+1} · {attendance_requests[i].get('employee')} — by {attendance_requests[i].get('requested_by_name') or attendance_requests[i].get('submitted_by')} ({attendance_requests[i].get('date')})",
+                    )
+                    a1, a2 = st.columns(2)
+                    with a1:
+                        if st.button("Mark Reviewed", key="approve_att_req"):
+                            r_item = attendance_requests[sel_idx]
+                            r_item["status"] = "Reviewed"
+                            r_item["action_by"] = current_user
+                            _save_json_list(att_req_path, attendance_requests)
+                            rev_key = f"{r_item.get('date')}|{_normalize_emp_key(str(r_item.get('employee')))}"
+                            reviewed_map[rev_key] = {"reviewed_by": current_user, "date": r_item.get("date")}
+                            _save_json_dict(reviewed_path, reviewed_map)
+                            st.rerun()
+                    with a2:
+                        if st.button("Reject Request", key="reject_att_req"):
+                            attendance_requests[sel_idx]["status"] = "Rejected"
+                            attendance_requests[sel_idx]["action_by"] = current_user
+                            _save_json_list(att_req_path, attendance_requests)
+                            st.rerun()
 
         with tab_lv:
             with st.form("submit_leave_form"):
@@ -988,21 +1027,30 @@ with main_col:
                     lv_start = st.date_input("Start Date", value=date.today(), key="lv_start")
                 with l4:
                     lv_end = st.date_input("End Date", value=date.today(), key="lv_end")
-                lv_reason = st.text_input("Reason", key="lv_reason")
+                lv_who_col, lv_reason_col, lv_file_col = st.columns([2, 2.5, 2])
+                with lv_who_col:
+                    lv_who = st.text_input("Who is raising this request?", value=default_emp, key="lv_who")
+                with lv_reason_col:
+                    lv_reason = st.text_input("Reason", key="lv_reason")
+                with lv_file_col:
+                    lv_proof = st.file_uploader("Upload Supporting Doc", type=["png", "jpg", "jpeg", "pdf"], key="lv_req_proof")
                 if st.form_submit_button("Apply Leave", type="primary"):
                     if lv_type == "Half Day":
                         lv_end = lv_start
                         days_val = 0.5
                     else:
                         days_val = max(1, (lv_end - lv_start).days + 1)
+                    saved_lv_proof = _save_request_proof(lv_proof, "lv")
                     leave_requests.append(
                         {
                             "employee": lv_emp,
+                            "requested_by_name": (lv_who or "").strip() or current_user,
                             "leave_type": lv_type,
                             "start_date": lv_start.isoformat(),
                             "end_date": lv_end.isoformat(),
                             "days": days_val,
                             "reason": (lv_reason or "").strip() or lv_type,
+                            "attachment": saved_lv_proof,
                             "status": "Pending",
                             "submitted_by": current_user,
                             "action_by": "",
@@ -1013,24 +1061,25 @@ with main_col:
                     st.rerun()
 
             vis_l = leave_requests if is_admin else [r for r in leave_requests if r.get("submitted_by") == current_user]
-            if vis_l:
-                st.dataframe(pd.DataFrame(vis_l[-MAX_REQUEST_ROWS:]), use_container_width=True, hide_index=True)
-                if is_admin:
-                    pending_lv = [i for i, r in enumerate(leave_requests) if r.get("status") == "Pending"]
-                    if pending_lv:
-                        sel_lv = st.selectbox("Select Pending Leave", pending_lv, format_func=lambda i: f"#{i+1} · {leave_requests[i].get('employee')} ({leave_requests[i].get('leave_type')}: {leave_requests[i].get('start_date')} → {leave_requests[i].get('end_date')})")
-                        b1, b2 = st.columns(2)
-                        with b1:
-                            if st.button("Approve Leave", key="approve_lv_req"):
-                                leave_requests[sel_lv]["status"] = "Approved"
-                                leave_requests[sel_lv]["action_by"] = current_user
-                                _save_json_list(leave_req_path, leave_requests)
-                                st.rerun()
-                        with b2:
-                            if st.button("Reject Leave", key="reject_lv_req"):
-                                leave_requests[sel_lv]["status"] = "Rejected"
-                                leave_requests[sel_lv]["action_by"] = current_user
-                                _save_json_list(leave_req_path, leave_requests)
-                                st.rerun()
-            else:
-                st.info("No leave requests.")
+            _render_requests_html_table(vis_l, kind="lv")
+            if vis_l and is_admin:
+                pending_lv = [i for i, r in enumerate(leave_requests) if r.get("status") == "Pending"]
+                if pending_lv:
+                    sel_lv = st.selectbox(
+                        "Select Pending Leave",
+                        pending_lv,
+                        format_func=lambda i: f"#{i+1} · {leave_requests[i].get('employee')} — by {leave_requests[i].get('requested_by_name') or leave_requests[i].get('submitted_by')} ({leave_requests[i].get('leave_type')})",
+                    )
+                    b1, b2 = st.columns(2)
+                    with b1:
+                        if st.button("Approve Leave", key="approve_lv_req"):
+                            leave_requests[sel_lv]["status"] = "Approved"
+                            leave_requests[sel_lv]["action_by"] = current_user
+                            _save_json_list(leave_req_path, leave_requests)
+                            st.rerun()
+                    with b2:
+                        if st.button("Reject Leave", key="reject_lv_req"):
+                            leave_requests[sel_lv]["status"] = "Rejected"
+                            leave_requests[sel_lv]["action_by"] = current_user
+                            _save_json_list(leave_req_path, leave_requests)
+                            st.rerun()
