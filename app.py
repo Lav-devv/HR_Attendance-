@@ -219,38 +219,45 @@ def _apply_approved_leaves_to_df(df: pd.DataFrame, leave_lookup: dict[tuple[str,
     return work_df.drop(columns=["_date_str", "_emp_norm"], errors="ignore")
 
 
-def _build_monthly_summary(df: pd.DataFrame, selected_month: str) -> pd.DataFrame:
+def _build_monthly_percentage_df(df: pd.DataFrame, selected_month: str) -> tuple[pd.DataFrame, int, str]:
     if df.empty or "Date" not in df.columns or "Employee" not in df.columns:
-        return pd.DataFrame()
+        return pd.DataFrame(), 0, ""
     m_df = df[df["Date"].astype(str).str.startswith(selected_month)].copy()
     if m_df.empty:
-        return pd.DataFrame()
-    m_df["Has Media"] = m_df["Has Media"].astype(bool) if "Has Media" in m_df.columns else False
+        return pd.DataFrame(), 0, ""
+
+    unique_days = sorted(m_df["Date"].astype(str).unique())
+    working_days = max(len(unique_days), int(m_df.groupby("Employee")["Date"].nunique().max()))
 
     rows = []
+    wa_lines = [f"*Monthly Attendance Summary ({selected_month})*", f"_Total Working Days: {working_days}_", ""]
     for emp, grp in m_df.groupby("Employee", dropna=False):
         statuses = grp["Status"].astype(str)
-        total = len(grp)
-        on_time = int(statuses.isin(["Present", "Reviewed"]).sum())
+        present = int(statuses.isin(["Present", "Reviewed"]).sum())
         late = int((statuses == "Late").sum())
         half_day = int((statuses == "Half Day").sum())
         approved_leave = int((statuses == "Approved Leave").sum())
         pending = int((statuses == "Pending review").sum())
-        verified = int(grp["Has Media"].sum())
-        ev_pct = round((verified / total) * 100, 1) if total else 0.0
+        effective_present = present + (0.5 * half_day) + approved_leave
+        absent = max(0, working_days - int(round(effective_present + pending)))
+        pct = round((effective_present / working_days) * 100, 2) if working_days else 0.0
         rows.append(
             {
                 "Employee": str(emp),
-                "Records": total,
-                "On Time / Reviewed": on_time,
+                "Total Working Days": working_days,
+                "Present": present,
                 "Late": late,
-                "Half Day": half_day,
                 "Approved Leave": approved_leave,
                 "Pending Review": pending,
-                "Evidence %": ev_pct,
+                "Absent": absent,
+                "Attendance %": pct,
             }
         )
-    return pd.DataFrame(rows).sort_values("Employee")
+        dot = "🟢" if pct >= 75 else ("🟡" if pct >= 40 else "🔴")
+        wa_lines.append(f"{dot} *{emp}*: *{pct:.1f}%* (Present: {present}, Late: {late}, Leave: {approved_leave}, Absent: {absent})")
+
+    out = pd.DataFrame(rows).sort_values(["Attendance %", "Employee"], ascending=[False, True]).reset_index(drop=True)
+    return out, working_days, "\n".join(wa_lines)
 
 
 def _get_secret_or_env(key: str) -> str:
@@ -370,16 +377,16 @@ def _pill_html(label: str, kind: str) -> str:
     )
 
 
-def _render_copy_button(text: str, label: str = "Copy WhatsApp Summary") -> None:
+def _render_copy_button(text: str, label: str = "Copy WhatsApp Summary", key_id: str = "tnCopyBtn") -> None:
     escaped = json.dumps(text)
     components.html(
         f"""
-        <button id="tnCopyBtn" style="
+        <button id="{key_id}" style="
             width:100%; background:#0F2942; color:#FFFFFF; border:none; border-radius:8px;
             padding:10px 14px; font-size:13.5px; font-weight:600; cursor:pointer;
             font-family:Inter,system-ui,sans-serif;"
             onclick='navigator.clipboard.writeText({escaped}).then(() => {{
-                const b = document.getElementById("tnCopyBtn");
+                const b = document.getElementById("{key_id}");
                 const prev = b.innerText;
                 b.innerText = "✓ Copied to Clipboard";
                 b.style.background = "#0D9488";
@@ -399,7 +406,7 @@ def _render_admin_panel_controls(
     prefix: str,
 ) -> None:
     if current_role != "admin":
-        st.info("View-only access: ZIP/CSV uploads and admin account controls are restricted to admins. Use the Request forms below to submit leave or review requests.")
+        st.info("View-only access: ZIP/CSV uploads and admin account controls are restricted to admins.")
         return
 
     emp_upload = st.file_uploader("Upload Employees (.csv)", type=["csv"], key=f"{prefix}_emp_csv")
@@ -450,7 +457,7 @@ st.markdown(
     [data-testid="stHeader"], [data-testid="stSidebar"], [data-testid="collapsedControl"] { display: none !important; }
     .block-container { padding-top: 0 !important; padding-bottom: 2.5rem; max-width: 1380px; }
 
-    label, .stTextInput label, .stSelectbox label, .stRadio label, .stDateInput label,
+    label, .stTextInput label, .stSelectbox label, .stMultiSelect label, .stRadio label, .stDateInput label,
     [data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] p,
     [data-testid="stWidgetLabel"] label, .stTextInput label p, .stForm label p,
     .stCaption, [data-testid="stCaptionContainer"] {
@@ -461,7 +468,7 @@ st.markdown(
     [data-baseweb="input"], [data-baseweb="base-input"],
     div[data-testid="stTextInput"] div[data-baseweb="input"],
     .stTextInput input, .stTextArea textarea, .stSelectbox div[data-baseweb="select"] > div,
-    .stDateInput input {
+    .stMultiSelect div[data-baseweb="select"] > div, .stDateInput input {
         background-color: #FFFFFF !important; color: #0F172A !important;
         -webkit-text-fill-color: #0F172A !important; border-color: #CBD5E1 !important; border-radius: 8px !important;
     }
@@ -473,6 +480,13 @@ st.markdown(
     }
     .stTextInput input::placeholder, .stTextArea textarea::placeholder {
         color: #64748B !important; -webkit-text-fill-color: #64748B !important; opacity: 1 !important;
+    }
+
+    /* Pure light dataframes & glide-data-grid */
+    [data-testid="stDataFrame"], [data-testid="stDataFrame"] > div,
+    [data-testid="stDataFrame"] iframe, .dvn-scroller {
+        background-color: #FFFFFF !important; color-scheme: light !important;
+        border-radius: 10px !important; border: 1px solid #E2E8F0 !important;
     }
 
     [data-testid="stFileUploader"], [data-testid="stFileUploaderDropzone"] {
@@ -572,7 +586,7 @@ st.markdown(
         background: #0F2942 !important; color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important;
         border: none !important; border-radius: 8px !important; font-weight: 600 !important;
     }
-    /* v8-viewer-leave-monthly-summary */
+    /* v9-light-ui-monthly-pct-admin-review */
 </style>
 """,
     unsafe_allow_html=True,
@@ -695,7 +709,8 @@ if uploaded_zip and os.path.exists(uploaded_zip):
             key = f"{str(row['Date']).strip()}|{_normalize_emp_key(str(row['Employee']))}"
             if key in normalized_reviewed:
                 entry = normalized_reviewed[key]
-                return pd.Series(["Reviewed", entry.get("reviewed_by", "Admin") if isinstance(entry, dict) else "Admin"])
+                reviewer = entry.get("reviewed_by", "Admin") if isinstance(entry, dict) else "Admin"
+                return pd.Series(["Reviewed", reviewer])
             if key in open_req_keys:
                 return pd.Series(["Pending review", ""])
             return pd.Series([row.get("Status", "Present"), ""])
@@ -791,22 +806,48 @@ with main_col:
                     emp = str(r.get("Employee", ""))
                     tm = str(r.get("Time", "—"))
                     st_val = str(r.get("Status", "Present"))
+                    reviewer_val = str(r.get("Reviewed By", "") or "—")
                     has_media = bool(r.get("Has Media", False)) if "Has Media" in r else False
                     punct_pill = _pill_html("Late", "warn") if st_val == "Late" else _pill_html("On time", "ok")
                     ev_pill = _pill_html("Verified", "ok") if has_media else _pill_html("Missing", "bad")
                     rev_pill = _pill_html("Pending", "info") if st_val == "Pending review" else _pill_html(st_val, "ok")
-                    rows_html.append(f"<tr><td><input type='checkbox'/></td><td><b>{emp}</b></td><td>{tm}</td><td>{punct_pill}</td><td>{ev_pill}</td><td>{rev_pill}</td></tr>")
+                    rows_html.append(
+                        f"<tr><td><input type='checkbox'/></td><td><b>{emp}</b></td><td>{tm}</td>"
+                        f"<td>{punct_pill}</td><td>{ev_pill}</td><td>{rev_pill}</td><td>{reviewer_val}</td></tr>"
+                    )
                 st.markdown(
-                    f"<table class='tn-table'><thead><tr><th></th><th>Employee</th><th>Check-in</th><th>Punctuality</th><th>Selfie / Geotag</th><th>Review Status</th></tr></thead><tbody>{''.join(rows_html)}</tbody></table>",
+                    f"<table class='tn-table'><thead><tr><th></th><th>Employee</th><th>Check-in</th><th>Punctuality</th><th>Selfie / Geotag</th><th>Review Status</th><th>Reviewed By</th></tr></thead><tbody>{''.join(rows_html)}</tbody></table>",
                     unsafe_allow_html=True,
                 )
+
+                # Admin Mark Pending as Reviewed (Multi-select + All Pending Today)
+                if is_admin:
+                    pending_emps = sorted(day_df[day_df["Status"] == "Pending review"]["Employee"].astype(str).unique())
+                    st.markdown("---")
+                    st.markdown("**Mark Pending as Reviewed**")
+                    selected_to_review = st.multiselect("Select employees to mark as Reviewed (records who reviewed it)", options=pending_emps)
+                    r1, r2 = st.columns(2)
+                    with r1:
+                        if st.button("Mark Selected as Reviewed", disabled=not selected_to_review, use_container_width=True):
+                            for emp_name in selected_to_review:
+                                key = f"{selected_date}|{_normalize_emp_key(emp_name)}"
+                                reviewed_map[key] = {"reviewed_by": current_user, "date": selected_date}
+                            _save_json_dict(reviewed_path, reviewed_map)
+                            st.rerun()
+                    with r2:
+                        if st.button("✓ Mark All Pending Today as Reviewed", disabled=not pending_emps, use_container_width=True):
+                            for emp_name in pending_emps:
+                                key = f"{selected_date}|{_normalize_emp_key(emp_name)}"
+                                reviewed_map[key] = {"reviewed_by": current_user, "date": selected_date}
+                            _save_json_dict(reviewed_path, reviewed_map)
+                            st.rerun()
 
     with right_col:
         with st.container(border=True):
             st.markdown("**Daily Shareable Summary**  \n<span style='color:#64748B;font-size:12.5px;'>Ready to share with management</span>", unsafe_allow_html=True)
             summary_text = generate_shareable_report(day_df, selected_date) if not day_df.empty else f"ATTENDANCE REPORT | {selected_date}\nNo records available."
             st.markdown(f"<div class='tn-summary-box'>{summary_text}</div>", unsafe_allow_html=True)
-            _render_copy_button(summary_text)
+            _render_copy_button(summary_text, key_id="tnDailyCopyBtn")
 
         with st.container(border=True):
             st.markdown("**Export Reports**")
@@ -815,28 +856,47 @@ with main_col:
             else:
                 st.button("Download Daily CSV", disabled=True, use_container_width=True)
 
-    # Monthly Attendance Summary
+    # Monthly Attendance Summary (%) with Progress Bar + WhatsApp Summary
     with st.container(border=True):
         m_hdr_l, m_hdr_r = st.columns([7, 3])
         months = sorted({d[:7] for d in dates if len(d) >= 7}, reverse=True) or [date.today().strftime("%Y-%m")]
         with m_hdr_l:
-            st.markdown("**Monthly Attendance Summary**  \n<span style='color:#64748B;font-size:12.5px;'>Employee-wise monthly breakdown & evidence %</span>", unsafe_allow_html=True)
+            st.markdown("**Monthly Attendance Summary (%)**  \n<span style='color:#64748B;font-size:12.5px;'>Select month for overall percentage & working-day breakdown</span>", unsafe_allow_html=True)
         with m_hdr_r:
             selected_month = st.selectbox("Select Month", months, label_visibility="collapsed")
 
-        monthly_df = _build_monthly_summary(attendance_df, selected_month)
+        monthly_df, working_days, monthly_wa = _build_monthly_percentage_df(attendance_df, selected_month)
         if monthly_df.empty:
             st.info(f"No monthly records found for {selected_month}.")
         else:
-            st.dataframe(monthly_df, use_container_width=True, hide_index=True)
-            st.download_button(
-                "↓ Export Monthly CSV",
-                data=monthly_df.to_csv(index=False).encode("utf-8"),
-                file_name=f"monthly_attendance_{selected_month}.csv",
-                mime="text/csv",
+            st.dataframe(
+                monthly_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Attendance %": st.column_config.ProgressColumn(
+                        "Attendance %",
+                        format="%.2f%%",
+                        min_value=0,
+                        max_value=100,
+                    )
+                },
             )
+            c_dl, c_cp = st.columns([3, 7])
+            with c_dl:
+                st.download_button(
+                    "% Download Monthly Summary %",
+                    data=monthly_df.to_csv(index=False).encode("utf-8"),
+                    file_name=f"monthly_attendance_{selected_month}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+            with c_cp:
+                _render_copy_button(monthly_wa, label="Copy Monthly WhatsApp Summary", key_id="tnMonthlyCopyBtn")
+            st.markdown("**Monthly WhatsApp Summary**")
+            st.markdown(f"<div class='tn-summary-box'>{monthly_wa}</div>", unsafe_allow_html=True)
 
-    # Attendance Review & Leave Requests (Viewer Submit + Admin Approve/Reject)
+    # Attendance Review & Leave Requests
     with st.container(border=True):
         st.markdown("**Attendance Review & Leave Requests**")
         emp_choices = sorted(attendance_df["Employee"].dropna().astype(str).unique()) if (not attendance_df.empty and "Employee" in attendance_df.columns) else []
