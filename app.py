@@ -33,7 +33,7 @@ st.set_page_config(
     page_title="TechNaka Attendance Analyzer",
     page_icon=LOGO_PATH if os.path.exists(LOGO_PATH) else "📊",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
 
 
@@ -354,7 +354,6 @@ def _render_admin_panel_controls(
     uploaded_zip_path: str,
     user_zip_path: str,
     current_user: str,
-    data_workspace: str,
     prefix: str,
 ) -> None:
     if current_role != "admin":
@@ -406,21 +405,8 @@ st.markdown(
 <style>
     :root { color-scheme: light; }
     .stApp, [data-testid="stAppViewContainer"] { background: #F4F7FA !important; color: #0F172A !important; }
-    [data-testid="stHeader"] { background: transparent !important; height: 0 !important; }
-    section[data-testid="stSidebar"] { background: #FFFFFF !important; border-right: 1px solid #E2E8F0 !important; }
-    section[data-testid="stSidebar"] * { color: #0F172A !important; }
+    [data-testid="stHeader"], [data-testid="stSidebar"], [data-testid="collapsedControl"] { display: none !important; }
     .block-container { padding-top: 0 !important; padding-bottom: 2.5rem; max-width: 1380px; }
-
-    /* Sidebar toggle visibility fix */
-    [data-testid="collapsedControl"],
-    [data-testid="stSidebarCollapseButton"],
-    [data-testid="stSidebarCollapseButton"] button {
-        background-color: #FFFFFF !important;
-        color: #0F2942 !important;
-        border: 1px solid #CBD5E1 !important;
-        border-radius: 8px !important;
-        opacity: 1 !important;
-    }
 
     /* Crisp dark text only; keep input surfaces and buttons white */
     label, .stTextInput label, .stSelectbox label, .stRadio label,
@@ -488,7 +474,7 @@ st.markdown(
         font-weight: 600 !important;
     }
 
-    /* Alerts white background with dark text (overrides Streamlit dark alert containers) */
+    /* Alerts white background with dark text */
     .stAlert, [data-testid="stAlert"], [data-testid="stNotification"],
     div[data-baseweb="notification"] {
         background-color: #F8FAFC !important;
@@ -542,17 +528,10 @@ st.markdown(
         height: 2.5px !important;
     }
 
-    [data-testid="stToolbar"] button, [data-testid="stToolbar"] svg,
-    [data-testid="stHeaderActionElements"] button {
-        color: #0F172A !important;
-        fill: #0F172A !important;
-        opacity: 1 !important;
-    }
-
     /* Topbar */
     .tn-topbar {
         background: #0F2942; color: #FFFFFF; padding: 14px 28px;
-        margin: 0 -4rem 24px -4rem; display: flex; align-items: center; justify-content: space-between;
+        margin: 0 -4rem 18px -4rem; display: flex; align-items: center; justify-content: space-between;
         box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
     }
     .tn-brand { display: flex; align-items: center; gap: 12px; }
@@ -601,7 +580,7 @@ st.markdown(
         background: #0F2942 !important; color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important;
         border: none !important; border-radius: 8px !important; font-weight: 600 !important;
     }
-    /* v6-guaranteed-admin-panel-and-light-alerts */
+    /* v7-left-collapsible-admin-panel */
 </style>
 """,
     unsafe_allow_html=True,
@@ -701,22 +680,6 @@ attendance_requests = _load_json_list(att_req_path)
 leave_requests = _load_json_list(leave_req_path)
 approved_leave_lookup = _build_approved_leave_lookup(leave_requests)
 
-with st.sidebar:
-    st.markdown(f"**{current_user}** · `{current_role.upper()}`")
-    if st.button("Logout", key="sidebar_logout", use_container_width=True):
-        _reset_auth_state()
-        st.rerun()
-    st.markdown("---")
-    _render_admin_panel_controls(
-        current_role=current_role,
-        private_emp_path=private_emp_path,
-        uploaded_zip_path=uploaded_zip_path,
-        user_zip_path=user_zip_path,
-        current_user=current_user,
-        data_workspace=data_workspace,
-        prefix="sb",
-    )
-
 uploaded_zip = _resolve_active_zip(user_zip_path, uploaded_zip_path)
 attendance_df = pd.DataFrame()
 if uploaded_zip and os.path.exists(uploaded_zip):
@@ -748,51 +711,56 @@ if uploaded_zip and os.path.exists(uploaded_zip):
         attendance_df[["Status", "Reviewed By"]] = attendance_df.apply(_apply_status, axis=1)
         attendance_df = _apply_approved_leaves_to_df(attendance_df, approved_leave_lookup)
 
-head_l, head_mid, head_r = st.columns([6.3, 1.7, 2.0])
-with head_l:
-    st.markdown("<div class='tn-kicker'>HR / Daily Tracking</div>", unsafe_allow_html=True)
-    st.markdown("<div class='tn-h1'>Daily Attendance Dashboard</div>", unsafe_allow_html=True)
-    st.markdown("<div class='tn-sub'>Track check-ins, verify attendance and share daily reports.</div>", unsafe_allow_html=True)
-with head_mid:
-    st.markdown("<div style='height:18px;'></div>", unsafe_allow_html=True)
-    btn_label = "✕ Close Admin Panel" if st.session_state.admin_panel_open else "⚙ Admin Panel"
+# Top button bar (Hide / Show Left Panel)
+btn_label = "« Hide Admin Panel" if st.session_state.admin_panel_open else "» Show Admin Panel"
+top_bar_l, top_bar_r = st.columns([2.2, 7.8])
+with top_bar_l:
     if st.button(btn_label, key="toggle_admin_panel_btn", use_container_width=True):
         st.session_state.admin_panel_open = not st.session_state.admin_panel_open
         st.rerun()
 
-dates = sorted(attendance_df["Date"].astype(str).unique(), reverse=True) if not attendance_df.empty and "Date" in attendance_df.columns else [date.today().isoformat()]
-with head_r:
-    st.caption("SELECT DATE")
-    selected_date = st.selectbox("Select Date", dates, label_visibility="collapsed")
-
+# Collapsible Left Panel + Main Dashboard
 if st.session_state.admin_panel_open:
-    with st.container(border=True):
-        top_p_l, top_p_r = st.columns([8, 2])
-        with top_p_l:
-            st.markdown("### Admin Controls — Uploads & Account Management")
-        with top_p_r:
+    side_col, main_col = st.columns([2.5, 7.5], gap="large")
+    with side_col:
+        with st.container(border=True):
+            st.markdown(f"**{current_user}** · `{current_role.upper()}`")
             if st.button("Logout", key="panel_logout", use_container_width=True):
                 _reset_auth_state()
                 st.rerun()
-        _render_admin_panel_controls(
-            current_role=current_role,
-            private_emp_path=private_emp_path,
-            uploaded_zip_path=uploaded_zip_path,
-            user_zip_path=user_zip_path,
-            current_user=current_user,
-            data_workspace=data_workspace,
-            prefix="pnl",
-        )
+            st.markdown("---")
+            _render_admin_panel_controls(
+                current_role=current_role,
+                private_emp_path=private_emp_path,
+                uploaded_zip_path=uploaded_zip_path,
+                user_zip_path=user_zip_path,
+                current_user=current_user,
+                prefix="pnl",
+            )
+else:
+    main_col = st.container()
 
-day_df = attendance_df[attendance_df["Date"].astype(str) == str(selected_date)].copy() if not attendance_df.empty else pd.DataFrame()
-total_cnt = len(day_df)
-on_time_cnt = int(day_df["Status"].isin(["Present", "Reviewed", "Approved Leave", "Half Day"]).sum()) if not day_df.empty else 0
-late_cnt = int((day_df["Status"] == "Late").sum()) if not day_df.empty else 0
-pending_cnt = int((day_df["Status"] == "Pending review").sum()) if not day_df.empty else 0
-evidence_cnt = int(day_df["Has Media"].astype(bool).sum()) if (not day_df.empty and "Has Media" in day_df.columns) else 0
+with main_col:
+    head_l, head_r = st.columns([7.5, 2.5])
+    with head_l:
+        st.markdown("<div class='tn-kicker'>HR / Daily Tracking</div>", unsafe_allow_html=True)
+        st.markdown("<div class='tn-h1'>Daily Attendance Dashboard</div>", unsafe_allow_html=True)
+        st.markdown("<div class='tn-sub'>Track check-ins, verify attendance and share daily reports.</div>", unsafe_allow_html=True)
 
-st.markdown(
-    f"""
+    dates = sorted(attendance_df["Date"].astype(str).unique(), reverse=True) if not attendance_df.empty and "Date" in attendance_df.columns else [date.today().isoformat()]
+    with head_r:
+        st.caption("SELECT DATE")
+        selected_date = st.selectbox("Select Date", dates, label_visibility="collapsed")
+
+    day_df = attendance_df[attendance_df["Date"].astype(str) == str(selected_date)].copy() if not attendance_df.empty else pd.DataFrame()
+    total_cnt = len(day_df)
+    on_time_cnt = int(day_df["Status"].isin(["Present", "Reviewed", "Approved Leave", "Half Day"]).sum()) if not day_df.empty else 0
+    late_cnt = int((day_df["Status"] == "Late").sum()) if not day_df.empty else 0
+    pending_cnt = int((day_df["Status"] == "Pending review").sum()) if not day_df.empty else 0
+    evidence_cnt = int(day_df["Has Media"].astype(bool).sum()) if (not day_df.empty and "Has Media" in day_df.columns) else 0
+
+    st.markdown(
+        f"""
 <div class="kpi-grid">
   <div class="kpi-card"><div class="kpi-top"><span>Recorded check-ins</span><span class="kpi-icon" style="background:#EFF6FF;color:#2563EB;">☰</span></div><div class="kpi-num">{total_cnt}</div><div class="kpi-hint">Records for selected date</div></div>
   <div class="kpi-card"><div class="kpi-top"><span>On time</span><span class="kpi-icon" style="background:#ECFDF5;color:#059669;">✓</span></div><div class="kpi-num">{on_time_cnt}</div><div class="kpi-hint">Illustrative 9 AM cutoff</div></div>
@@ -801,74 +769,74 @@ st.markdown(
   <div class="kpi-card"><div class="kpi-top"><span>Evidence verified</span><span class="kpi-icon" style="background:#ECFDF5;color:#059669;">✓</span></div><div class="kpi-num">{evidence_cnt}</div><div class="kpi-hint">Selfie / geotag available</div></div>
 </div>
 """,
-    unsafe_allow_html=True,
-)
+        unsafe_allow_html=True,
+    )
 
-left_col, right_col = st.columns([6.6, 3.4], gap="medium")
+    left_col, right_col = st.columns([6.6, 3.4], gap="medium")
 
-with left_col:
-    with st.container(border=True):
-        t_l, t_r = st.columns([7, 3])
-        with t_l:
-            st.markdown(f"**Employee Attendance**  \n<span style='color:#64748B;font-size:12.5px;'>{selected_date} · {total_cnt} check-ins</span>", unsafe_allow_html=True)
-        with t_r:
+    with left_col:
+        with st.container(border=True):
+            t_l, t_r = st.columns([7, 3])
+            with t_l:
+                st.markdown(f"**Employee Attendance**  \n<span style='color:#64748B;font-size:12.5px;'>{selected_date} · {total_cnt} check-ins</span>", unsafe_allow_html=True)
+            with t_r:
+                if not day_df.empty:
+                    st.download_button("↓ Export CSV", data=day_df.to_csv(index=False).encode("utf-8"), file_name=f"attendance_{selected_date}.csv", mime="text/csv", use_container_width=True)
+
+            filter_choice = st.radio("Filter", ["All", "On time", "Late", "Pending review"], horizontal=True, label_visibility="collapsed")
+
+            if day_df.empty:
+                st.info("No check-ins recorded for this date.")
+            else:
+                view_df = day_df.copy()
+                if filter_choice == "On time":
+                    view_df = view_df[view_df["Status"].isin(["Present", "Reviewed", "Approved Leave", "Half Day"])]
+                elif filter_choice == "Late":
+                    view_df = view_df[view_df["Status"] == "Late"]
+                elif filter_choice == "Pending review":
+                    view_df = view_df[view_df["Status"] == "Pending review"]
+
+                rows_html = []
+                for _, r in view_df.iterrows():
+                    emp = str(r.get("Employee", ""))
+                    tm = str(r.get("Time", "—"))
+                    st_val = str(r.get("Status", "Present"))
+                    has_media = bool(r.get("Has Media", False)) if "Has Media" in r else False
+                    punct_pill = _pill_html("Late", "warn") if st_val == "Late" else _pill_html("On time", "ok")
+                    ev_pill = _pill_html("Verified", "ok") if has_media else _pill_html("Missing", "bad")
+                    rev_pill = _pill_html("Pending", "info") if st_val == "Pending review" else _pill_html(st_val, "ok")
+                    rows_html.append(f"<tr><td><input type='checkbox'/></td><td><b>{emp}</b></td><td>{tm}</td><td>{punct_pill}</td><td>{ev_pill}</td><td>{rev_pill}</td></tr>")
+                st.markdown(
+                    f"<table class='tn-table'><thead><tr><th></th><th>Employee</th><th>Check-in</th><th>Punctuality</th><th>Selfie / Geotag</th><th>Review Status</th></tr></thead><tbody>{''.join(rows_html)}</tbody></table>",
+                    unsafe_allow_html=True,
+                )
+
+    with right_col:
+        with st.container(border=True):
+            st.markdown("**Daily Shareable Summary**  \n<span style='color:#64748B;font-size:12.5px;'>Ready to share with management</span>", unsafe_allow_html=True)
+            summary_text = generate_shareable_report(day_df, selected_date) if not day_df.empty else f"ATTENDANCE REPORT | {selected_date}\nNo records available."
+            st.markdown(f"<div class='tn-summary-box'>{summary_text}</div>", unsafe_allow_html=True)
+            _render_copy_button(summary_text)
+
+        with st.container(border=True):
+            st.markdown("**Export Reports**")
             if not day_df.empty:
-                st.download_button("↓ Export CSV", data=day_df.to_csv(index=False).encode("utf-8"), file_name=f"attendance_{selected_date}.csv", mime="text/csv", use_container_width=True)
-
-        filter_choice = st.radio("Filter", ["All", "On time", "Late", "Pending review"], horizontal=True, label_visibility="collapsed")
-
-        if day_df.empty:
-            st.info("No check-ins recorded for this date.")
-        else:
-            view_df = day_df.copy()
-            if filter_choice == "On time":
-                view_df = view_df[view_df["Status"].isin(["Present", "Reviewed", "Approved Leave", "Half Day"])]
-            elif filter_choice == "Late":
-                view_df = view_df[view_df["Status"] == "Late"]
-            elif filter_choice == "Pending review":
-                view_df = view_df[view_df["Status"] == "Pending review"]
-
-            rows_html = []
-            for _, r in view_df.iterrows():
-                emp = str(r.get("Employee", ""))
-                tm = str(r.get("Time", "—"))
-                st_val = str(r.get("Status", "Present"))
-                has_media = bool(r.get("Has Media", False)) if "Has Media" in r else False
-                punct_pill = _pill_html("Late", "warn") if st_val == "Late" else _pill_html("On time", "ok")
-                ev_pill = _pill_html("Verified", "ok") if has_media else _pill_html("Missing", "bad")
-                rev_pill = _pill_html("Pending", "info") if st_val == "Pending review" else _pill_html(st_val, "ok")
-                rows_html.append(f"<tr><td><input type='checkbox'/></td><td><b>{emp}</b></td><td>{tm}</td><td>{punct_pill}</td><td>{ev_pill}</td><td>{rev_pill}</td></tr>")
-            st.markdown(
-                f"<table class='tn-table'><thead><tr><th></th><th>Employee</th><th>Check-in</th><th>Punctuality</th><th>Selfie / Geotag</th><th>Review Status</th></tr></thead><tbody>{''.join(rows_html)}</tbody></table>",
-                unsafe_allow_html=True,
-            )
-
-with right_col:
-    with st.container(border=True):
-        st.markdown("**Daily Shareable Summary**  \n<span style='color:#64748B;font-size:12.5px;'>Ready to share with management</span>", unsafe_allow_html=True)
-        summary_text = generate_shareable_report(day_df, selected_date) if not day_df.empty else f"ATTENDANCE REPORT | {selected_date}\nNo records available."
-        st.markdown(f"<div class='tn-summary-box'>{summary_text}</div>", unsafe_allow_html=True)
-        _render_copy_button(summary_text)
+                st.download_button("Download Daily CSV", data=day_df.to_csv(index=False).encode("utf-8"), file_name=f"report_{selected_date}.csv", mime="text/csv", use_container_width=True)
+            else:
+                st.button("Download Daily CSV", disabled=True, use_container_width=True)
 
     with st.container(border=True):
-        st.markdown("**Export Reports**")
-        if not day_df.empty:
-            st.download_button("Download Daily CSV", data=day_df.to_csv(index=False).encode("utf-8"), file_name=f"report_{selected_date}.csv", mime="text/csv", use_container_width=True)
-        else:
-            st.button("Download Daily CSV", disabled=True, use_container_width=True)
-
-with st.container(border=True):
-    st.markdown("**Attendance Review & Leave Requests**")
-    tab_att, tab_lv = st.tabs(["Attendance Review Requests", "Half-Day / Multi-Day Leave Requests"])
-    with tab_att:
-        vis_a = attendance_requests if is_admin else [r for r in attendance_requests if r.get("submitted_by") == current_user]
-        if vis_a:
-            st.dataframe(pd.DataFrame(vis_a[-MAX_REQUEST_ROWS:]), use_container_width=True, hide_index=True)
-        else:
-            st.info("No requests.")
-    with tab_lv:
-        vis_l = leave_requests if is_admin else [r for r in leave_requests if r.get("submitted_by") == current_user]
-        if vis_l:
-            st.dataframe(pd.DataFrame(vis_l[-MAX_REQUEST_ROWS:]), use_container_width=True, hide_index=True)
-        else:
-            st.info("No leave requests.")
+        st.markdown("**Attendance Review & Leave Requests**")
+        tab_att, tab_lv = st.tabs(["Attendance Review Requests", "Half-Day / Multi-Day Leave Requests"])
+        with tab_att:
+            vis_a = attendance_requests if is_admin else [r for r in attendance_requests if r.get("submitted_by") == current_user]
+            if vis_a:
+                st.dataframe(pd.DataFrame(vis_a[-MAX_REQUEST_ROWS:]), use_container_width=True, hide_index=True)
+            else:
+                st.info("No requests.")
+        with tab_lv:
+            vis_l = leave_requests if is_admin else [r for r in leave_requests if r.get("submitted_by") == current_user]
+            if vis_l:
+                st.dataframe(pd.DataFrame(vis_l[-MAX_REQUEST_ROWS:]), use_container_width=True, hide_index=True)
+            else:
+                st.info("No leave requests.")
