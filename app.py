@@ -283,6 +283,65 @@ st.markdown(
         opacity: 1 !important;
     }
 
+    /* 1. File Uploaders white with dark text */
+    [data-testid="stFileUploader"],
+    [data-testid="stFileUploaderDropzone"] {
+        background-color: #FFFFFF !important;
+        border: 1px dashed #CBD5E1 !important;
+        color: #0F172A !important;
+        border-radius: 8px !important;
+    }
+    [data-testid="stFileUploader"] *,
+    [data-testid="stFileUploaderDropzone"] * {
+        color: #0F172A !important;
+        -webkit-text-fill-color: #0F172A !important;
+    }
+
+    /* 2. Logout and regular buttons white with dark text */
+    .stButton > button, .stDownloadButton > button {
+        background-color: #FFFFFF !important;
+        color: #0F172A !important;
+        -webkit-text-fill-color: #0F172A !important;
+        border: 1px solid #CBD5E1 !important;
+        border-radius: 8px !important;
+        font-weight: 600 !important;
+    }
+
+    /* 3. Alerts ('No check-ins' / 'No requests') white background with dark text */
+    .stAlert,
+    [data-testid="stAlert"],
+    [data-testid="stNotification"] {
+        background-color: #FFFFFF !important;
+        border: 1px solid #E2E8F0 !important;
+        color: #0F172A !important;
+        border-radius: 8px !important;
+    }
+    .stAlert *,
+    [data-testid="stAlert"] *,
+    [data-testid="stNotification"] * {
+        color: #0F172A !important;
+        -webkit-text-fill-color: #0F172A !important;
+    }
+
+    /* 4. Filter radio pills & tabs contrast */
+    div[role="radiogroup"] { gap: 6px; flex-wrap: wrap; margin: 10px 0 14px 0; }
+    div[role="radiogroup"] label {
+        background: #FFFFFF !important;
+        border: 1px solid #E2E8F0 !important;
+        color: #0F172A !important;
+        -webkit-text-fill-color: #0F172A !important;
+        padding: 4px 12px !important;
+        border-radius: 999px !important;
+        font-size: 12.5px !important;
+        font-weight: 600 !important;
+    }
+    div[role="radiogroup"] label[data-checked="true"] {
+        background: #0F2942 !important;
+        border-color: #0F2942 !important;
+        color: #FFFFFF !important;
+        -webkit-text-fill-color: #FFFFFF !important;
+    }
+
     /* Fix Login tabs & toolbar icons contrast */
     button[data-baseweb="tab"],
     button[data-baseweb="tab"] p,
@@ -303,6 +362,11 @@ st.markdown(
         border-bottom: 2px solid #0D9488 !important;
     }
     .stTabs [data-baseweb="tab-list"] { gap: 8px; border-bottom: 1px solid #E2E8F0 !important; }
+    [data-testid="stTabHighlight"],
+    [data-baseweb="tab-highlight"] {
+        background-color: #0F2942 !important;
+        height: 2.5px !important;
+    }
 
     [data-testid="stToolbar"] button,
     [data-testid="stToolbar"] svg,
@@ -342,19 +406,13 @@ st.markdown(
     .kpi-num { font-size: 30px; font-weight: 800; color: #0F172A; margin: 8px 0 4px 0; line-height: 1; }
     .kpi-hint { font-size: 11.5px; color: #94A3B8; }
 
-    /* Containers & Pills */
+    /* Containers */
     [data-testid="stVerticalBlockBorderWrapper"] {
         background: #FFFFFF !important; border: 1px solid #E2E8F0 !important;
         border-radius: 12px !important; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04) !important;
     }
-    div[role="radiogroup"] { gap: 6px; flex-wrap: wrap; margin: 10px 0 14px 0; }
-    div[role="radiogroup"] label {
-        background: #F8FAFC !important; border: 1px solid #E2E8F0 !important; color: #334155 !important;
-        padding: 4px 12px !important; border-radius: 999px !important; font-size: 12.5px !important; font-weight: 600 !important;
-    }
-    div[role="radiogroup"] label[data-checked="true"] {
-        background: #0F2942 !important; border-color: #0F2942 !important; color: #FFFFFF !important;
-    }
+
+    /* Table & summary */
     .tn-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
     .tn-table th {
         text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
@@ -367,13 +425,11 @@ st.markdown(
         border-radius: 10px; padding: 14px 16px; font-size: 13px; color: #334155;
         white-space: pre-wrap; line-height: 1.55; margin-bottom: 12px;
     }
+
+    /* Primary submit/action buttons */
     .stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"], .stFormSubmitButton > button {
-        background: #0F2942 !important; color: #FFFFFF !important; border: none !important;
-        border-radius: 8px !important; font-weight: 600 !important;
-    }
-    .stDownloadButton > button {
-        background: #FFFFFF !important; color: #0F2942 !important; border: 1px solid #CBD5E1 !important;
-        border-radius: 8px !important; font-weight: 600 !important;
+        background: #0F2942 !important; color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important;
+        border: none !important; border-radius: 8px !important; font-weight: 600 !important;
     }
     /* v3-contrast-fix */
 </style>
