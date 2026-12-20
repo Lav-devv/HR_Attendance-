@@ -3,7 +3,6 @@ import re
 import json
 import base64
 import zipfile
-import tempfile
 import inspect
 from datetime import date, timedelta
 import urllib.request
@@ -260,7 +259,60 @@ st.markdown(
     section[data-testid="stSidebar"] * { color: #0F172A !important; }
     .block-container { padding-top: 0 !important; padding-bottom: 2.5rem; max-width: 1380px; }
 
-    /* Unified Topbar */
+    /* Force crisp dark text across all labels, tabs, and inputs */
+    label, .stTextInput label, .stSelectbox label, .stRadio label,
+    [data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] p,
+    [data-testid="stWidgetLabel"] label, .stTextInput label p, .stForm label p,
+    .stCaption, [data-testid="stCaptionContainer"] {
+        color: #0F172A !important;
+        -webkit-text-fill-color: #0F172A !important;
+        opacity: 1 !important;
+        font-weight: 600 !important;
+    }
+
+    .stTextInput input, .stTextArea textarea, .stSelectbox div[data-baseweb="select"] > div {
+        background: #FFFFFF !important;
+        color: #0F172A !important;
+        -webkit-text-fill-color: #0F172A !important;
+        border-color: #CBD5E1 !important;
+        border-radius: 8px !important;
+    }
+    .stTextInput input::placeholder, .stTextArea textarea::placeholder {
+        color: #64748B !important;
+        -webkit-text-fill-color: #64748B !important;
+        opacity: 1 !important;
+    }
+
+    /* Fix Login tabs & toolbar icons contrast */
+    button[data-baseweb="tab"],
+    button[data-baseweb="tab"] p,
+    button[data-baseweb="tab"] div,
+    .stTabs [data-baseweb="tab"],
+    .stTabs [data-baseweb="tab"] * {
+        color: #334155 !important;
+        -webkit-text-fill-color: #334155 !important;
+        opacity: 1 !important;
+        font-weight: 600 !important;
+    }
+    button[data-baseweb="tab"][aria-selected="true"],
+    button[data-baseweb="tab"][aria-selected="true"] p,
+    button[data-baseweb="tab"][aria-selected="true"] div {
+        color: #0F2942 !important;
+        -webkit-text-fill-color: #0F2942 !important;
+        font-weight: 700 !important;
+        border-bottom: 2px solid #0D9488 !important;
+    }
+    .stTabs [data-baseweb="tab-list"] { gap: 8px; border-bottom: 1px solid #E2E8F0 !important; }
+
+    [data-testid="stToolbar"] button,
+    [data-testid="stToolbar"] svg,
+    [data-testid="stHeaderActionElements"] button {
+        color: #0F172A !important;
+        fill: #0F172A !important;
+        opacity: 1 !important;
+    }
+
+    /* Topbar */
     .tn-topbar {
         background: #0F2942; color: #FFFFFF; padding: 14px 28px;
         margin: 0 -4rem 24px -4rem; display: flex; align-items: center; justify-content: space-between;
@@ -275,12 +327,10 @@ st.markdown(
         align-items: center; justify-content: center; margin-left: 10px;
     }
 
-    /* Typography */
+    /* Typography & KPIs */
     .tn-kicker { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: #0D9488; text-transform: uppercase; }
     .tn-h1 { font-size: 28px; font-weight: 800; color: #0F172A; margin: 2px 0 4px 0; }
     .tn-sub { font-size: 13.5px; color: #64748B; margin-bottom: 18px; }
-
-    /* KPI Grid */
     .kpi-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; margin-bottom: 20px; }
     @media (max-width: 1100px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     .kpi-card {
@@ -292,21 +342,11 @@ st.markdown(
     .kpi-num { font-size: 30px; font-weight: 800; color: #0F172A; margin: 8px 0 4px 0; line-height: 1; }
     .kpi-hint { font-size: 11.5px; color: #94A3B8; }
 
-    /* Streamlit native containers & cards */
+    /* Containers & Pills */
     [data-testid="stVerticalBlockBorderWrapper"] {
         background: #FFFFFF !important; border: 1px solid #E2E8F0 !important;
         border-radius: 12px !important; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04) !important;
     }
-    .stTextInput input, .stSelectbox div[data-baseweb="select"] > div {
-        background: #FFFFFF !important; color: #0F172A !important; border-color: #CBD5E1 !important; border-radius: 8px !important;
-    }
-    .stTabs [data-baseweb="tab-list"] { gap: 8px; border-bottom: 1px solid #E2E8F0 !important; }
-    .stTabs [data-baseweb="tab"] {
-        background: transparent !important; color: #64748B !important; font-weight: 600 !important; border-radius: 8px 8px 0 0 !important;
-    }
-    .stTabs [aria-selected="true"] { color: #0F2942 !important; border-bottom: 2px solid #0D9488 !important; }
-
-    /* Radio pills for filter bar */
     div[role="radiogroup"] { gap: 6px; flex-wrap: wrap; margin: 10px 0 14px 0; }
     div[role="radiogroup"] label {
         background: #F8FAFC !important; border: 1px solid #E2E8F0 !important; color: #334155 !important;
@@ -315,8 +355,6 @@ st.markdown(
     div[role="radiogroup"] label[data-checked="true"] {
         background: #0F2942 !important; border-color: #0F2942 !important; color: #FFFFFF !important;
     }
-
-    /* Table & summary */
     .tn-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
     .tn-table th {
         text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
@@ -329,12 +367,15 @@ st.markdown(
         border-radius: 10px; padding: 14px 16px; font-size: 13px; color: #334155;
         white-space: pre-wrap; line-height: 1.55; margin-bottom: 12px;
     }
-    .stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] {
-        background: #0F2942 !important; color: #FFFFFF !important; border: none !important; border-radius: 8px !important; font-weight: 600 !important;
+    .stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"], .stFormSubmitButton > button {
+        background: #0F2942 !important; color: #FFFFFF !important; border: none !important;
+        border-radius: 8px !important; font-weight: 600 !important;
     }
     .stDownloadButton > button {
-        background: #FFFFFF !important; color: #0F2942 !important; border: 1px solid #CBD5E1 !important; border-radius: 8px !important; font-weight: 600 !important;
+        background: #FFFFFF !important; color: #0F2942 !important; border: 1px solid #CBD5E1 !important;
+        border-radius: 8px !important; font-weight: 600 !important;
     }
+    /* v3-contrast-fix */
 </style>
 """,
     unsafe_allow_html=True,
@@ -365,7 +406,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# ── LOGIN / REGISTER / FORGOT PASSWORD ────────────────────────────────────────
 if not st.session_state.authenticated or not st.session_state.username:
     _, mid, _ = st.columns([1, 1.15, 1])
     with mid:
@@ -412,7 +452,6 @@ if not st.session_state.authenticated or not st.session_state.username:
                         (st.success if ok else st.error)(msg)
     st.stop()
 
-# ── AUTHENTICATED WORKSPACE ───────────────────────────────────────────────────
 current_user = st.session_state.username
 current_role = st.session_state.role
 is_admin = current_role == "admin"
