@@ -310,6 +310,7 @@ def _reset_auth_state() -> None:
     st.session_state.username = None
     st.session_state.role = "viewer"
     st.session_state.employee_name = ""
+    st.session_state.admin_panel_open = False
 
 
 def _pill_html(label: str, kind: str) -> str:
@@ -345,6 +346,59 @@ def _render_copy_button(text: str, label: str = "Copy WhatsApp Summary") -> None
         """,
         height=46,
     )
+
+
+def _render_admin_panel_controls(
+    current_role: str,
+    private_emp_path: str,
+    uploaded_zip_path: str,
+    user_zip_path: str,
+    current_user: str,
+    data_workspace: str,
+    prefix: str,
+) -> None:
+    if current_role != "admin":
+        st.info("View-only access: only admins can upload ZIP/CSV files or manage admin accounts.")
+        return
+
+    emp_upload = st.file_uploader("Upload Employees (.csv)", type=["csv"], key=f"{prefix}_emp_csv")
+    if emp_upload is not None:
+        with open(private_emp_path, "wb") as f:
+            f.write(emp_upload.getbuffer())
+        st.cache_data.clear()
+        st.success("Saved employees.csv")
+
+    zip_file_input = st.file_uploader("Upload Attendance (.zip)", type=["zip"], key=f"{prefix}_att_zip")
+    if zip_file_input is not None and zip_file_input.size <= MAX_ZIP_MB * 1024 * 1024:
+        zip_bytes = zip_file_input.getbuffer().tobytes()
+        with open(uploaded_zip_path, "wb") as f:
+            f.write(zip_bytes)
+        with open(user_zip_path, "wb") as uf:
+            uf.write(zip_bytes)
+        st.cache_data.clear()
+        ok_sync, msg_sync = _sync_zip_to_github(zip_bytes, current_user, current_role)
+        (st.success if ok_sync else st.info)(msg_sync)
+
+    st.markdown("---")
+    st.markdown("**Create Another Admin Account**")
+    with st.form(f"{prefix}_create_admin_form"):
+        adm_id_input = st.text_input("New Admin ID (must include 'admin')")
+        adm_pass_input = st.text_input("New Admin Password (min 6 chars)", type="password")
+        adm_label_input = st.text_input("Display Name")
+        if st.form_submit_button("Create Admin Account", type="primary", use_container_width=True):
+            ok, msg = _create_admin_safe(current_role, adm_id_input, adm_pass_input, adm_label_input)
+            (st.success if ok else st.error)(msg)
+            if ok:
+                st.rerun()
+
+    st.markdown("**Change / Reset Admin Password**")
+    admin_options = _list_admins_safe()
+    with st.form(f"{prefix}_change_admin_password_form"):
+        target_admin = st.selectbox("Select Admin Account", options=admin_options)
+        new_adm_pass = st.text_input("New Password for Selected Admin", type="password")
+        if st.form_submit_button("Change Admin Password", type="primary", use_container_width=True):
+            ok, msg = _reset_admin_password_safe(current_role, target_admin, new_adm_pass)
+            (st.success if ok else st.error)(msg)
 
 
 st.markdown(
@@ -434,14 +488,16 @@ st.markdown(
         font-weight: 600 !important;
     }
 
-    /* Alerts white background with dark text */
-    .stAlert, [data-testid="stAlert"], [data-testid="stNotification"] {
-        background-color: #FFFFFF !important;
-        border: 1px solid #E2E8F0 !important;
+    /* Alerts white background with dark text (overrides Streamlit dark alert containers) */
+    .stAlert, [data-testid="stAlert"], [data-testid="stNotification"],
+    div[data-baseweb="notification"] {
+        background-color: #F8FAFC !important;
+        border: 1px solid #CBD5E1 !important;
         color: #0F172A !important;
         border-radius: 8px !important;
     }
-    .stAlert *, [data-testid="stAlert"] *, [data-testid="stNotification"] * {
+    .stAlert *, [data-testid="stAlert"] *, [data-testid="stNotification"] *,
+    div[data-baseweb="notification"] * {
         color: #0F172A !important;
         -webkit-text-fill-color: #0F172A !important;
     }
@@ -545,7 +601,7 @@ st.markdown(
         background: #0F2942 !important; color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important;
         border: none !important; border-radius: 8px !important; font-weight: 600 !important;
     }
-    /* v5-expanded-sidebar-admin-controls */
+    /* v6-guaranteed-admin-panel-and-light-alerts */
 </style>
 """,
     unsafe_allow_html=True,
@@ -553,6 +609,8 @@ st.markdown(
 
 if "authenticated" not in st.session_state:
     _reset_auth_state()
+if "admin_panel_open" not in st.session_state:
+    st.session_state.admin_panel_open = False
 
 avatar_letter = (st.session_state.get("username") or "A")[:1].upper()
 right_status = f"Logged in: {st.session_state.username}" if st.session_state.get("authenticated") else "Attendance Management"
@@ -601,6 +659,7 @@ if not st.session_state.authenticated or not st.session_state.username:
                             st.session_state.username = user_info["username"]
                             st.session_state.role = user_info["role"]
                             st.session_state.employee_name = user_info.get("employee_name", "")
+                            st.session_state.admin_panel_open = user_info["role"] == "admin"
                             st.rerun()
                         else:
                             st.error("Invalid username or password.")
@@ -644,50 +703,19 @@ approved_leave_lookup = _build_approved_leave_lookup(leave_requests)
 
 with st.sidebar:
     st.markdown(f"**{current_user}** · `{current_role.upper()}`")
-    if st.button("Logout", use_container_width=True):
+    if st.button("Logout", key="sidebar_logout", use_container_width=True):
         _reset_auth_state()
         st.rerun()
-
-    if is_admin:
-        st.markdown("---")
-        emp_upload = st.file_uploader("Upload Employees (.csv)", type=["csv"], key="emp_csv")
-        if emp_upload is not None:
-            with open(private_emp_path, "wb") as f:
-                f.write(emp_upload.getbuffer())
-            st.success("Saved employees.csv")
-
-        zip_file_input = st.file_uploader("Upload Attendance (.zip)", type=["zip"], key="att_zip")
-        if zip_file_input is not None and zip_file_input.size <= MAX_ZIP_MB * 1024 * 1024:
-            zip_bytes = zip_file_input.getbuffer().tobytes()
-            with open(uploaded_zip_path, "wb") as f:
-                f.write(zip_bytes)
-            with open(user_zip_path, "wb") as uf:
-                uf.write(zip_bytes)
-            ok_sync, msg_sync = _sync_zip_to_github(zip_bytes, current_user, current_role)
-            (st.success if ok_sync else st.info)(msg_sync)
-
-        st.markdown("---")
-        with st.expander("Admin Account Management", expanded=True):
-            with st.form("create_admin_form"):
-                adm_id_input = st.text_input("New Admin ID (must include 'admin')")
-                adm_pass_input = st.text_input("New Admin Password (min 6 chars)", type="password")
-                adm_label_input = st.text_input("Display Name")
-                if st.form_submit_button("Create Admin Account", type="primary", use_container_width=True):
-                    ok, msg = _create_admin_safe(current_role, adm_id_input, adm_pass_input, adm_label_input)
-                    (st.success if ok else st.error)(msg)
-                    if ok:
-                        st.rerun()
-
-            admin_options = _list_admins_safe()
-            with st.form("change_admin_password_form"):
-                target_admin = st.selectbox("Select Admin Account", options=admin_options)
-                new_adm_pass = st.text_input("New Password for Selected Admin", type="password")
-                if st.form_submit_button("Change Admin Password", type="primary", use_container_width=True):
-                    ok, msg = _reset_admin_password_safe(current_role, target_admin, new_adm_pass)
-                    (st.success if ok else st.error)(msg)
-    else:
-        st.markdown("---")
-        st.info("View-only access: only admins can upload ZIP/CSV files or manage admin accounts.")
+    st.markdown("---")
+    _render_admin_panel_controls(
+        current_role=current_role,
+        private_emp_path=private_emp_path,
+        uploaded_zip_path=uploaded_zip_path,
+        user_zip_path=user_zip_path,
+        current_user=current_user,
+        data_workspace=data_workspace,
+        prefix="sb",
+    )
 
 uploaded_zip = _resolve_active_zip(user_zip_path, uploaded_zip_path)
 attendance_df = pd.DataFrame()
@@ -720,16 +748,41 @@ if uploaded_zip and os.path.exists(uploaded_zip):
         attendance_df[["Status", "Reviewed By"]] = attendance_df.apply(_apply_status, axis=1)
         attendance_df = _apply_approved_leaves_to_df(attendance_df, approved_leave_lookup)
 
-head_l, head_r = st.columns([7.5, 2.5])
+head_l, head_mid, head_r = st.columns([6.3, 1.7, 2.0])
 with head_l:
     st.markdown("<div class='tn-kicker'>HR / Daily Tracking</div>", unsafe_allow_html=True)
     st.markdown("<div class='tn-h1'>Daily Attendance Dashboard</div>", unsafe_allow_html=True)
     st.markdown("<div class='tn-sub'>Track check-ins, verify attendance and share daily reports.</div>", unsafe_allow_html=True)
+with head_mid:
+    st.markdown("<div style='height:18px;'></div>", unsafe_allow_html=True)
+    btn_label = "✕ Close Admin Panel" if st.session_state.admin_panel_open else "⚙ Admin Panel"
+    if st.button(btn_label, key="toggle_admin_panel_btn", use_container_width=True):
+        st.session_state.admin_panel_open = not st.session_state.admin_panel_open
+        st.rerun()
 
 dates = sorted(attendance_df["Date"].astype(str).unique(), reverse=True) if not attendance_df.empty and "Date" in attendance_df.columns else [date.today().isoformat()]
 with head_r:
     st.caption("SELECT DATE")
     selected_date = st.selectbox("Select Date", dates, label_visibility="collapsed")
+
+if st.session_state.admin_panel_open:
+    with st.container(border=True):
+        top_p_l, top_p_r = st.columns([8, 2])
+        with top_p_l:
+            st.markdown("### Admin Controls — Uploads & Account Management")
+        with top_p_r:
+            if st.button("Logout", key="panel_logout", use_container_width=True):
+                _reset_auth_state()
+                st.rerun()
+        _render_admin_panel_controls(
+            current_role=current_role,
+            private_emp_path=private_emp_path,
+            uploaded_zip_path=uploaded_zip_path,
+            user_zip_path=user_zip_path,
+            current_user=current_user,
+            data_workspace=data_workspace,
+            prefix="pnl",
+        )
 
 day_df = attendance_df[attendance_df["Date"].astype(str) == str(selected_date)].copy() if not attendance_df.empty else pd.DataFrame()
 total_cnt = len(day_df)
