@@ -482,7 +482,6 @@ st.markdown(
         color: #64748B !important; -webkit-text-fill-color: #64748B !important; opacity: 1 !important;
     }
 
-    /* Pure light dataframes & glide-data-grid */
     [data-testid="stDataFrame"], [data-testid="stDataFrame"] > div,
     [data-testid="stDataFrame"] iframe, .dvn-scroller {
         background-color: #FFFFFF !important; color-scheme: light !important;
@@ -586,7 +585,7 @@ st.markdown(
         background: #0F2942 !important; color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important;
         border: none !important; border-radius: 8px !important; font-weight: 600 !important;
     }
-    /* v9-light-ui-monthly-pct-admin-review */
+    /* v10-light-html-monthly-bars */
 </style>
 """,
     unsafe_allow_html=True,
@@ -820,7 +819,6 @@ with main_col:
                     unsafe_allow_html=True,
                 )
 
-                # Admin Mark Pending as Reviewed (Multi-select + All Pending Today)
                 if is_admin:
                     pending_emps = sorted(day_df[day_df["Status"] == "Pending review"]["Employee"].astype(str).unique())
                     st.markdown("---")
@@ -856,7 +854,6 @@ with main_col:
             else:
                 st.button("Download Daily CSV", disabled=True, use_container_width=True)
 
-    # Monthly Attendance Summary (%) with Progress Bar + WhatsApp Summary
     with st.container(border=True):
         m_hdr_l, m_hdr_r = st.columns([7, 3])
         months = sorted({d[:7] for d in dates if len(d) >= 7}, reverse=True) or [date.today().strftime("%Y-%m")]
@@ -869,19 +866,46 @@ with main_col:
         if monthly_df.empty:
             st.info(f"No monthly records found for {selected_month}.")
         else:
-            st.dataframe(
-                monthly_df,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "Attendance %": st.column_config.ProgressColumn(
-                        "Attendance %",
-                        format="%.2f%%",
-                        min_value=0,
-                        max_value=100,
-                    )
-                },
+            m_rows_html = []
+            for _, mr in monthly_df.iterrows():
+                emp_n = str(mr["Employee"])
+                w_days = int(mr["Total Working Days"])
+                p_cnt = int(mr["Present"])
+                l_cnt = int(mr["Late"])
+                lv_cnt = int(mr["Approved Leave"])
+                pend_cnt = int(mr["Pending Review"])
+                abs_cnt = int(mr["Absent"])
+                pct_val = float(mr["Attendance %"])
+                bar_color = "#16A34A" if pct_val >= 75 else ("#D97706" if pct_val >= 40 else "#DC2626")
+                bar_width = max(0.0, min(100.0, pct_val))
+                m_rows_html.append(
+                    f"<tr>"
+                    f"<td><b>{emp_n}</b></td>"
+                    f"<td>{w_days}</td>"
+                    f"<td>{p_cnt}</td>"
+                    f"<td>{l_cnt}</td>"
+                    f"<td>{lv_cnt}</td>"
+                    f"<td>{pend_cnt}</td>"
+                    f"<td>{abs_cnt}</td>"
+                    f"<td style='min-width:170px;'>"
+                    f"<div style='display:flex;align-items:center;gap:8px;'>"
+                    f"<div style='flex:1;height:8px;background:#E2E8F0;border-radius:999px;overflow:hidden;'>"
+                    f"<div style='width:{bar_width:.1f}%;height:100%;background:{bar_color};border-radius:999px;'></div>"
+                    f"</div>"
+                    f"<span style='font-weight:700;font-size:12.5px;color:#0F172A;min-width:54px;text-align:right;'>{pct_val:.2f}%</span>"
+                    f"</div>"
+                    f"</td>"
+                    f"</tr>"
+                )
+            st.markdown(
+                "<div style='overflow-x:auto;'>"
+                "<table class='tn-table'><thead><tr>"
+                "<th>Employee</th><th>Total Working Days</th><th>Present</th><th>Late</th>"
+                "<th>Approved Leave</th><th>Pending Review</th><th>Absent</th><th>Attendance %</th>"
+                f"</tr></thead><tbody>{''.join(m_rows_html)}</tbody></table></div>",
+                unsafe_allow_html=True,
             )
+            st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
             c_dl, c_cp = st.columns([3, 7])
             with c_dl:
                 st.download_button(
@@ -896,7 +920,6 @@ with main_col:
             st.markdown("**Monthly WhatsApp Summary**")
             st.markdown(f"<div class='tn-summary-box'>{monthly_wa}</div>", unsafe_allow_html=True)
 
-    # Attendance Review & Leave Requests
     with st.container(border=True):
         st.markdown("**Attendance Review & Leave Requests**")
         emp_choices = sorted(attendance_df["Employee"].dropna().astype(str).unique()) if (not attendance_df.empty and "Employee" in attendance_df.columns) else []
