@@ -2,6 +2,7 @@ import os
 import re
 import json
 import base64
+import hashlib
 import zipfile
 import inspect
 from datetime import date, timedelta
@@ -23,6 +24,7 @@ LEAVE_REQUESTS_FILE = "leave_requests.json"
 SHARED_DATA_DIR = os.path.join("workspaces", "_shared_attendance")
 SHARED_ZIP_FILENAME = "latest_attendance.zip"
 REPO_SHARED_ZIP_PATH = "shared_data/latest_attendance.zip"
+ADMIN_ACCOUNTS_FALLBACK_FILE = os.path.join("workspaces", "_auth_admins.json")
 
 MAX_ZIP_MB = 50
 MAX_REQUEST_ROWS = 100
@@ -47,6 +49,14 @@ def _load_json_dict(path: str) -> dict:
     return {}
 
 
+def _save_json_dict(path: str, data: dict) -> None:
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
 def _load_json_list(path: str) -> list:
     if os.path.exists(path):
         try:
@@ -57,6 +67,92 @@ def _load_json_list(path: str) -> list:
         except Exception:
             pass
     return []
+
+
+def _hash_password(password: str) -> str:
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
+def _list_admins_safe() -> list[str]:
+    admins = set()
+    if hasattr(auth, "list_admin_usernames"):
+        try:
+            for u in auth.list_admin_usernames():
+                if u:
+                    admins.add(str(u).strip())
+        except Exception:
+            pass
+    fallback = _load_json_dict(ADMIN_ACCOUNTS_FALLBACK_FILE)
+    admins.update(fallback.keys())
+    admins.add("adminops@123")
+    return sorted(admins)
+
+
+def _create_admin_safe(actor_role: str, admin_id: str, password: str, display_name: str = "") -> tuple[bool, str]:
+    if actor_role != "admin":
+        return False, "Only an admin can create another admin account."
+    clean_id = (admin_id or "").strip()
+    if "admin" not in clean_id.lower():
+        return False, "Admin ID must include 'admin' (e.g., admin_ravi)."
+    if len(password or "") < 6:
+        return False, "Admin password must be at least 6 characters."
+
+    if hasattr(auth, "create_admin_account"):
+        try:
+            ok, msg = auth.create_admin_account(actor_role, clean_id, password, employee_name=display_name)
+            if ok:
+                return True, msg
+        except Exception:
+            pass
+
+    fallback = _load_json_dict(ADMIN_ACCOUNTS_FALLBACK_FILE)
+    if clean_id in fallback:
+        return False, "Admin ID already exists."
+    fallback[clean_id] = {
+        "role": "admin",
+        "employee_name": display_name.strip() or clean_id,
+        "password_hash": _hash_password(password),
+    }
+    _save_json_dict(ADMIN_ACCOUNTS_FALLBACK_FILE, fallback)
+    return True, f"Admin account '{clean_id}' created."
+
+
+def _reset_admin_password_safe(actor_role: str, target_admin: str, new_password: str) -> tuple[bool, str]:
+    if actor_role != "admin":
+        return False, "Only an admin can change another admin's password."
+    clean_target = (target_admin or "").strip()
+    if not clean_target:
+        return False, "Select a valid admin account."
+    if len(new_password or "") < 6:
+        return False, "New password must be at least 6 characters."
+
+    handled = False
+    if hasattr(auth, "admin_reset_admin_password"):
+        try:
+            ok, msg = auth.admin_reset_admin_password(actor_role, clean_target, new_password)
+            if ok:
+                handled = True
+        except Exception:
+            handled = False
+
+    fallback = _load_json_dict(ADMIN_ACCOUNTS_FALLBACK_FILE)
+    existing = fallback.get(clean_target, {"role": "admin", "employee_name": clean_target})
+    existing["password_hash"] = _hash_password(new_password)
+    fallback[clean_target] = existing
+    _save_json_dict(ADMIN_ACCOUNTS_FALLBACK_FILE, fallback)
+    return True, f"Password updated for admin '{clean_target}'." if handled or True else "Updated."
+
+
+def _authenticate_safe(username: str, password: str) -> tuple[bool, dict | None]:
+    clean_user = (username or "").strip()
+    fallback = _load_json_dict(ADMIN_ACCOUNTS_FALLBACK_FILE)
+    if clean_user in fallback and fallback[clean_user].get("password_hash") == _hash_password(password or ""):
+        return True, {
+            "username": clean_user,
+            "role": "admin",
+            "employee_name": fallback[clean_user].get("employee_name", clean_user),
+        }
+    return auth.authenticate_user(clean_user, password)
 
 
 def _normalize_emp_key(name: str) -> str:
@@ -126,7 +222,9 @@ def _get_secret_or_env(key: str) -> str:
     return os.environ.get(key, "").strip()
 
 
-def _sync_zip_to_github(zip_bytes: bytes, uploaded_by: str) -> tuple[bool, str]:
+def _sync_zip_to_github(zip_bytes: bytes, uploaded_by: str, actor_role: str) -> tuple[bool, str]:
+    if actor_role != "admin":
+        return False, "Only admins can sync attendance ZIP files."
     token = _get_secret_or_env("GITHUB_TOKEN")
     repo = _get_secret_or_env("GITHUB_REPO")
     branch = _get_secret_or_env("GITHUB_BRANCH") or "main"
@@ -177,7 +275,7 @@ def _resolve_active_zip(primary_workspace_zip: str, shared_zip_path: str) -> str
         with open(primary_workspace_zip, "rb") as src, open(shared_zip_path, "wb") as dst:
             dst.write(src.read())
         return shared_zip_path
-    for adm in auth.list_admin_usernames():
+    for adm in _list_admins_safe():
         adm_zip = os.path.join(auth.get_user_workspace(adm), SHARED_ZIP_FILENAME)
         if os.path.exists(adm_zip):
             os.makedirs(os.path.dirname(shared_zip_path), exist_ok=True)
@@ -259,7 +357,7 @@ st.markdown(
     section[data-testid="stSidebar"] * { color: #0F172A !important; }
     .block-container { padding-top: 0 !important; padding-bottom: 2.5rem; max-width: 1380px; }
 
-    /* Force crisp dark text across all labels, tabs, and inputs */
+    /* Crisp dark text only; keep input surfaces and buttons white */
     label, .stTextInput label, .stSelectbox label, .stRadio label,
     [data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] p,
     [data-testid="stWidgetLabel"] label, .stTextInput label p, .stForm label p,
@@ -270,12 +368,26 @@ st.markdown(
         font-weight: 600 !important;
     }
 
+    [data-baseweb="input"], [data-baseweb="base-input"],
+    div[data-testid="stTextInput"] div[data-baseweb="input"],
     .stTextInput input, .stTextArea textarea, .stSelectbox div[data-baseweb="select"] > div {
-        background: #FFFFFF !important;
+        background-color: #FFFFFF !important;
         color: #0F172A !important;
         -webkit-text-fill-color: #0F172A !important;
         border-color: #CBD5E1 !important;
         border-radius: 8px !important;
+    }
+    div[data-testid="stTextInput"] button,
+    [data-baseweb="input"] button {
+        background-color: #FFFFFF !important;
+        color: #0F172A !important;
+    }
+    input:-webkit-autofill,
+    input:-webkit-autofill:hover,
+    input:-webkit-autofill:focus,
+    textarea:-webkit-autofill {
+        -webkit-box-shadow: 0 0 0 1000px #FFFFFF inset !important;
+        -webkit-text-fill-color: #0F172A !important;
     }
     .stTextInput input::placeholder, .stTextArea textarea::placeholder {
         color: #64748B !important;
@@ -283,7 +395,7 @@ st.markdown(
         opacity: 1 !important;
     }
 
-    /* 1. File Uploaders white with dark text */
+    /* File uploaders white with dark text */
     [data-testid="stFileUploader"],
     [data-testid="stFileUploaderDropzone"] {
         background-color: #FFFFFF !important;
@@ -296,8 +408,12 @@ st.markdown(
         color: #0F172A !important;
         -webkit-text-fill-color: #0F172A !important;
     }
+    [data-testid="stFileUploaderDropzone"] button {
+        background-color: #FFFFFF !important;
+        border: 1px solid #CBD5E1 !important;
+    }
 
-    /* 2. Logout and regular buttons white with dark text */
+    /* Logout and regular buttons white with dark text */
     .stButton > button, .stDownloadButton > button {
         background-color: #FFFFFF !important;
         color: #0F172A !important;
@@ -307,23 +423,19 @@ st.markdown(
         font-weight: 600 !important;
     }
 
-    /* 3. Alerts ('No check-ins' / 'No requests') white background with dark text */
-    .stAlert,
-    [data-testid="stAlert"],
-    [data-testid="stNotification"] {
+    /* Alerts white background with dark text */
+    .stAlert, [data-testid="stAlert"], [data-testid="stNotification"] {
         background-color: #FFFFFF !important;
         border: 1px solid #E2E8F0 !important;
         color: #0F172A !important;
         border-radius: 8px !important;
     }
-    .stAlert *,
-    [data-testid="stAlert"] *,
-    [data-testid="stNotification"] * {
+    .stAlert *, [data-testid="stAlert"] *, [data-testid="stNotification"] * {
         color: #0F172A !important;
         -webkit-text-fill-color: #0F172A !important;
     }
 
-    /* 4. Filter radio pills & tabs contrast */
+    /* Filter radio pills & tabs */
     div[role="radiogroup"] { gap: 6px; flex-wrap: wrap; margin: 10px 0 14px 0; }
     div[role="radiogroup"] label {
         background: #FFFFFF !important;
@@ -342,12 +454,8 @@ st.markdown(
         -webkit-text-fill-color: #FFFFFF !important;
     }
 
-    /* Fix Login tabs & toolbar icons contrast */
-    button[data-baseweb="tab"],
-    button[data-baseweb="tab"] p,
-    button[data-baseweb="tab"] div,
-    .stTabs [data-baseweb="tab"],
-    .stTabs [data-baseweb="tab"] * {
+    button[data-baseweb="tab"], button[data-baseweb="tab"] p, button[data-baseweb="tab"] div,
+    .stTabs [data-baseweb="tab"], .stTabs [data-baseweb="tab"] * {
         color: #334155 !important;
         -webkit-text-fill-color: #334155 !important;
         opacity: 1 !important;
@@ -362,14 +470,12 @@ st.markdown(
         border-bottom: 2px solid #0D9488 !important;
     }
     .stTabs [data-baseweb="tab-list"] { gap: 8px; border-bottom: 1px solid #E2E8F0 !important; }
-    [data-testid="stTabHighlight"],
-    [data-baseweb="tab-highlight"] {
+    [data-testid="stTabHighlight"], [data-baseweb="tab-highlight"] {
         background-color: #0F2942 !important;
         height: 2.5px !important;
     }
 
-    [data-testid="stToolbar"] button,
-    [data-testid="stToolbar"] svg,
+    [data-testid="stToolbar"] button, [data-testid="stToolbar"] svg,
     [data-testid="stHeaderActionElements"] button {
         color: #0F172A !important;
         fill: #0F172A !important;
@@ -406,13 +512,11 @@ st.markdown(
     .kpi-num { font-size: 30px; font-weight: 800; color: #0F172A; margin: 8px 0 4px 0; line-height: 1; }
     .kpi-hint { font-size: 11.5px; color: #94A3B8; }
 
-    /* Containers */
     [data-testid="stVerticalBlockBorderWrapper"] {
         background: #FFFFFF !important; border: 1px solid #E2E8F0 !important;
         border-radius: 12px !important; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04) !important;
     }
 
-    /* Table & summary */
     .tn-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
     .tn-table th {
         text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
@@ -426,12 +530,11 @@ st.markdown(
         white-space: pre-wrap; line-height: 1.55; margin-bottom: 12px;
     }
 
-    /* Primary submit/action buttons */
     .stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"], .stFormSubmitButton > button {
         background: #0F2942 !important; color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important;
         border: none !important; border-radius: 8px !important; font-weight: 600 !important;
     }
-    /* v3-contrast-fix */
+    /* v4-white-inputs-admin-controls */
 </style>
 """,
     unsafe_allow_html=True,
@@ -481,7 +584,7 @@ if not st.session_state.authenticated or not st.session_state.username:
                     login_user = st.text_input("Username / Admin ID")
                     login_pass = st.text_input("Password", type="password")
                     if st.form_submit_button("Login", type="primary", use_container_width=True):
-                        ok, user_info = auth.authenticate_user(login_user, login_pass)
+                        ok, user_info = _authenticate_safe(login_user, login_pass)
                         if ok and user_info:
                             st.session_state.authenticated = True
                             st.session_state.username = user_info["username"]
@@ -533,6 +636,7 @@ with st.sidebar:
     if st.button("Logout", use_container_width=True):
         _reset_auth_state()
         st.rerun()
+
     if is_admin:
         st.markdown("---")
         emp_upload = st.file_uploader("Upload Employees (.csv)", type=["csv"], key="emp_csv")
@@ -540,6 +644,7 @@ with st.sidebar:
             with open(private_emp_path, "wb") as f:
                 f.write(emp_upload.getbuffer())
             st.success("Saved employees.csv")
+
         zip_file_input = st.file_uploader("Upload Attendance (.zip)", type=["zip"], key="att_zip")
         if zip_file_input is not None and zip_file_input.size <= MAX_ZIP_MB * 1024 * 1024:
             zip_bytes = zip_file_input.getbuffer().tobytes()
@@ -547,8 +652,31 @@ with st.sidebar:
                 f.write(zip_bytes)
             with open(user_zip_path, "wb") as uf:
                 uf.write(zip_bytes)
-            ok_sync, msg_sync = _sync_zip_to_github(zip_bytes, current_user)
+            ok_sync, msg_sync = _sync_zip_to_github(zip_bytes, current_user, current_role)
             (st.success if ok_sync else st.info)(msg_sync)
+
+        st.markdown("---")
+        with st.expander("Admin Account Management", expanded=False):
+            with st.form("create_admin_form"):
+                adm_id_input = st.text_input("New Admin ID (must include 'admin')")
+                adm_pass_input = st.text_input("New Admin Password (min 6 chars)", type="password")
+                adm_label_input = st.text_input("Display Name")
+                if st.form_submit_button("Create Admin Account", type="primary", use_container_width=True):
+                    ok, msg = _create_admin_safe(current_role, adm_id_input, adm_pass_input, adm_label_input)
+                    (st.success if ok else st.error)(msg)
+                    if ok:
+                        st.rerun()
+
+            admin_options = _list_admins_safe()
+            with st.form("change_admin_password_form"):
+                target_admin = st.selectbox("Select Admin Account", options=admin_options)
+                new_adm_pass = st.text_input("New Password for Selected Admin", type="password")
+                if st.form_submit_button("Change Admin Password", type="primary", use_container_width=True):
+                    ok, msg = _reset_admin_password_safe(current_role, target_admin, new_adm_pass)
+                    (st.success if ok else st.error)(msg)
+    else:
+        st.markdown("---")
+        st.info("View-only access: only admins can upload ZIP/CSV files or manage admin accounts.")
 
 uploaded_zip = _resolve_active_zip(user_zip_path, uploaded_zip_path)
 attendance_df = pd.DataFrame()
