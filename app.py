@@ -33,7 +33,7 @@ st.set_page_config(
     page_title="TechNaka Attendance Analyzer",
     page_icon=LOGO_PATH if os.path.exists(LOGO_PATH) else "📊",
     layout="wide",
-    initial_sidebar_state="collapsed",
+    initial_sidebar_state="expanded",
 )
 
 
@@ -357,6 +357,17 @@ st.markdown(
     section[data-testid="stSidebar"] * { color: #0F172A !important; }
     .block-container { padding-top: 0 !important; padding-bottom: 2.5rem; max-width: 1380px; }
 
+    /* Sidebar toggle visibility fix */
+    [data-testid="collapsedControl"],
+    [data-testid="stSidebarCollapseButton"],
+    [data-testid="stSidebarCollapseButton"] button {
+        background-color: #FFFFFF !important;
+        color: #0F2942 !important;
+        border: 1px solid #CBD5E1 !important;
+        border-radius: 8px !important;
+        opacity: 1 !important;
+    }
+
     /* Crisp dark text only; keep input surfaces and buttons white */
     label, .stTextInput label, .stSelectbox label, .stRadio label,
     [data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] p,
@@ -534,7 +545,7 @@ st.markdown(
         background: #0F2942 !important; color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important;
         border: none !important; border-radius: 8px !important; font-weight: 600 !important;
     }
-    /* v4-white-inputs-admin-controls */
+    /* v5-expanded-sidebar-admin-controls */
 </style>
 """,
     unsafe_allow_html=True,
@@ -656,7 +667,7 @@ with st.sidebar:
             (st.success if ok_sync else st.info)(msg_sync)
 
         st.markdown("---")
-        with st.expander("Admin Account Management", expanded=False):
+        with st.expander("Admin Account Management", expanded=True):
             with st.form("create_admin_form"):
                 adm_id_input = st.text_input("New Admin ID (must include 'admin')")
                 adm_pass_input = st.text_input("New Admin Password (min 6 chars)", type="password")
