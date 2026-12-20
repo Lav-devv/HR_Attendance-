@@ -69,6 +69,14 @@ def _load_json_list(path: str) -> list:
     return []
 
 
+def _save_json_list(path: str, data: list) -> None:
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
 def _hash_password(password: str) -> str:
     return hashlib.sha256(password.encode("utf-8")).hexdigest()
 
@@ -209,6 +217,40 @@ def _apply_approved_leaves_to_df(df: pd.DataFrame, leave_lookup: dict[tuple[str,
             work_df.at[idx, "Status"] = meta["status"]
             work_df.at[idx, "Reviewed By"] = meta["approved_by"]
     return work_df.drop(columns=["_date_str", "_emp_norm"], errors="ignore")
+
+
+def _build_monthly_summary(df: pd.DataFrame, selected_month: str) -> pd.DataFrame:
+    if df.empty or "Date" not in df.columns or "Employee" not in df.columns:
+        return pd.DataFrame()
+    m_df = df[df["Date"].astype(str).str.startswith(selected_month)].copy()
+    if m_df.empty:
+        return pd.DataFrame()
+    m_df["Has Media"] = m_df["Has Media"].astype(bool) if "Has Media" in m_df.columns else False
+
+    rows = []
+    for emp, grp in m_df.groupby("Employee", dropna=False):
+        statuses = grp["Status"].astype(str)
+        total = len(grp)
+        on_time = int(statuses.isin(["Present", "Reviewed"]).sum())
+        late = int((statuses == "Late").sum())
+        half_day = int((statuses == "Half Day").sum())
+        approved_leave = int((statuses == "Approved Leave").sum())
+        pending = int((statuses == "Pending review").sum())
+        verified = int(grp["Has Media"].sum())
+        ev_pct = round((verified / total) * 100, 1) if total else 0.0
+        rows.append(
+            {
+                "Employee": str(emp),
+                "Records": total,
+                "On Time / Reviewed": on_time,
+                "Late": late,
+                "Half Day": half_day,
+                "Approved Leave": approved_leave,
+                "Pending Review": pending,
+                "Evidence %": ev_pct,
+            }
+        )
+    return pd.DataFrame(rows).sort_values("Employee")
 
 
 def _get_secret_or_env(key: str) -> str:
@@ -357,7 +399,7 @@ def _render_admin_panel_controls(
     prefix: str,
 ) -> None:
     if current_role != "admin":
-        st.info("View-only access: only admins can upload ZIP/CSV files or manage admin accounts.")
+        st.info("View-only access: ZIP/CSV uploads and admin account controls are restricted to admins. Use the Request forms below to submit leave or review requests.")
         return
 
     emp_upload = st.file_uploader("Upload Employees (.csv)", type=["csv"], key=f"{prefix}_emp_csv")
@@ -408,127 +450,78 @@ st.markdown(
     [data-testid="stHeader"], [data-testid="stSidebar"], [data-testid="collapsedControl"] { display: none !important; }
     .block-container { padding-top: 0 !important; padding-bottom: 2.5rem; max-width: 1380px; }
 
-    /* Crisp dark text only; keep input surfaces and buttons white */
-    label, .stTextInput label, .stSelectbox label, .stRadio label,
+    label, .stTextInput label, .stSelectbox label, .stRadio label, .stDateInput label,
     [data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] p,
     [data-testid="stWidgetLabel"] label, .stTextInput label p, .stForm label p,
     .stCaption, [data-testid="stCaptionContainer"] {
-        color: #0F172A !important;
-        -webkit-text-fill-color: #0F172A !important;
-        opacity: 1 !important;
-        font-weight: 600 !important;
+        color: #0F172A !important; -webkit-text-fill-color: #0F172A !important;
+        opacity: 1 !important; font-weight: 600 !important;
     }
 
     [data-baseweb="input"], [data-baseweb="base-input"],
     div[data-testid="stTextInput"] div[data-baseweb="input"],
-    .stTextInput input, .stTextArea textarea, .stSelectbox div[data-baseweb="select"] > div {
-        background-color: #FFFFFF !important;
-        color: #0F172A !important;
-        -webkit-text-fill-color: #0F172A !important;
-        border-color: #CBD5E1 !important;
-        border-radius: 8px !important;
+    .stTextInput input, .stTextArea textarea, .stSelectbox div[data-baseweb="select"] > div,
+    .stDateInput input {
+        background-color: #FFFFFF !important; color: #0F172A !important;
+        -webkit-text-fill-color: #0F172A !important; border-color: #CBD5E1 !important; border-radius: 8px !important;
     }
-    div[data-testid="stTextInput"] button,
-    [data-baseweb="input"] button {
-        background-color: #FFFFFF !important;
-        color: #0F172A !important;
+    div[data-testid="stTextInput"] button, [data-baseweb="input"] button {
+        background-color: #FFFFFF !important; color: #0F172A !important;
     }
-    input:-webkit-autofill,
-    input:-webkit-autofill:hover,
-    input:-webkit-autofill:focus,
-    textarea:-webkit-autofill {
-        -webkit-box-shadow: 0 0 0 1000px #FFFFFF inset !important;
-        -webkit-text-fill-color: #0F172A !important;
+    input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:focus, textarea:-webkit-autofill {
+        -webkit-box-shadow: 0 0 0 1000px #FFFFFF inset !important; -webkit-text-fill-color: #0F172A !important;
     }
     .stTextInput input::placeholder, .stTextArea textarea::placeholder {
-        color: #64748B !important;
-        -webkit-text-fill-color: #64748B !important;
-        opacity: 1 !important;
+        color: #64748B !important; -webkit-text-fill-color: #64748B !important; opacity: 1 !important;
     }
 
-    /* File uploaders white with dark text */
-    [data-testid="stFileUploader"],
-    [data-testid="stFileUploaderDropzone"] {
-        background-color: #FFFFFF !important;
-        border: 1px dashed #CBD5E1 !important;
-        color: #0F172A !important;
-        border-radius: 8px !important;
+    [data-testid="stFileUploader"], [data-testid="stFileUploaderDropzone"] {
+        background-color: #FFFFFF !important; border: 1px dashed #CBD5E1 !important;
+        color: #0F172A !important; border-radius: 8px !important;
     }
-    [data-testid="stFileUploader"] *,
-    [data-testid="stFileUploaderDropzone"] * {
-        color: #0F172A !important;
-        -webkit-text-fill-color: #0F172A !important;
+    [data-testid="stFileUploader"] *, [data-testid="stFileUploaderDropzone"] * {
+        color: #0F172A !important; -webkit-text-fill-color: #0F172A !important;
     }
-    [data-testid="stFileUploaderDropzone"] button {
-        background-color: #FFFFFF !important;
-        border: 1px solid #CBD5E1 !important;
-    }
+    [data-testid="stFileUploaderDropzone"] button { background-color: #FFFFFF !important; border: 1px solid #CBD5E1 !important; }
 
-    /* Logout and regular buttons white with dark text */
     .stButton > button, .stDownloadButton > button {
-        background-color: #FFFFFF !important;
-        color: #0F172A !important;
-        -webkit-text-fill-color: #0F172A !important;
-        border: 1px solid #CBD5E1 !important;
-        border-radius: 8px !important;
-        font-weight: 600 !important;
+        background-color: #FFFFFF !important; color: #0F172A !important;
+        -webkit-text-fill-color: #0F172A !important; border: 1px solid #CBD5E1 !important;
+        border-radius: 8px !important; font-weight: 600 !important;
     }
 
-    /* Alerts white background with dark text */
-    .stAlert, [data-testid="stAlert"], [data-testid="stNotification"],
-    div[data-baseweb="notification"] {
-        background-color: #F8FAFC !important;
-        border: 1px solid #CBD5E1 !important;
-        color: #0F172A !important;
-        border-radius: 8px !important;
+    .stAlert, [data-testid="stAlert"], [data-testid="stNotification"], div[data-baseweb="notification"] {
+        background-color: #F8FAFC !important; border: 1px solid #CBD5E1 !important;
+        color: #0F172A !important; border-radius: 8px !important;
     }
-    .stAlert *, [data-testid="stAlert"] *, [data-testid="stNotification"] *,
-    div[data-baseweb="notification"] * {
-        color: #0F172A !important;
-        -webkit-text-fill-color: #0F172A !important;
+    .stAlert *, [data-testid="stAlert"] *, [data-testid="stNotification"] *, div[data-baseweb="notification"] * {
+        color: #0F172A !important; -webkit-text-fill-color: #0F172A !important;
     }
 
-    /* Filter radio pills & tabs */
     div[role="radiogroup"] { gap: 6px; flex-wrap: wrap; margin: 10px 0 14px 0; }
     div[role="radiogroup"] label {
-        background: #FFFFFF !important;
-        border: 1px solid #E2E8F0 !important;
-        color: #0F172A !important;
-        -webkit-text-fill-color: #0F172A !important;
-        padding: 4px 12px !important;
-        border-radius: 999px !important;
-        font-size: 12.5px !important;
-        font-weight: 600 !important;
+        background: #FFFFFF !important; border: 1px solid #E2E8F0 !important;
+        color: #0F172A !important; -webkit-text-fill-color: #0F172A !important;
+        padding: 4px 12px !important; border-radius: 999px !important; font-size: 12.5px !important; font-weight: 600 !important;
     }
     div[role="radiogroup"] label[data-checked="true"] {
-        background: #0F2942 !important;
-        border-color: #0F2942 !important;
-        color: #FFFFFF !important;
-        -webkit-text-fill-color: #FFFFFF !important;
+        background: #0F2942 !important; border-color: #0F2942 !important;
+        color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important;
     }
 
     button[data-baseweb="tab"], button[data-baseweb="tab"] p, button[data-baseweb="tab"] div,
     .stTabs [data-baseweb="tab"], .stTabs [data-baseweb="tab"] * {
-        color: #334155 !important;
-        -webkit-text-fill-color: #334155 !important;
-        opacity: 1 !important;
-        font-weight: 600 !important;
+        color: #334155 !important; -webkit-text-fill-color: #334155 !important; opacity: 1 !important; font-weight: 600 !important;
     }
     button[data-baseweb="tab"][aria-selected="true"],
     button[data-baseweb="tab"][aria-selected="true"] p,
     button[data-baseweb="tab"][aria-selected="true"] div {
-        color: #0F2942 !important;
-        -webkit-text-fill-color: #0F2942 !important;
-        font-weight: 700 !important;
-        border-bottom: 2px solid #0D9488 !important;
+        color: #0F2942 !important; -webkit-text-fill-color: #0F2942 !important;
+        font-weight: 700 !important; border-bottom: 2px solid #0D9488 !important;
     }
     .stTabs [data-baseweb="tab-list"] { gap: 8px; border-bottom: 1px solid #E2E8F0 !important; }
-    [data-testid="stTabHighlight"], [data-baseweb="tab-highlight"] {
-        background-color: #0F2942 !important;
-        height: 2.5px !important;
-    }
+    [data-testid="stTabHighlight"], [data-baseweb="tab-highlight"] { background-color: #0F2942 !important; height: 2.5px !important; }
 
-    /* Topbar */
     .tn-topbar {
         background: #0F2942; color: #FFFFFF; padding: 14px 28px;
         margin: 0 -4rem 18px -4rem; display: flex; align-items: center; justify-content: space-between;
@@ -543,7 +536,6 @@ st.markdown(
         align-items: center; justify-content: center; margin-left: 10px;
     }
 
-    /* Typography & KPIs */
     .tn-kicker { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: #0D9488; text-transform: uppercase; }
     .tn-h1 { font-size: 28px; font-weight: 800; color: #0F172A; margin: 2px 0 4px 0; }
     .tn-sub { font-size: 13.5px; color: #64748B; margin-bottom: 18px; }
@@ -580,7 +572,7 @@ st.markdown(
         background: #0F2942 !important; color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important;
         border: none !important; border-radius: 8px !important; font-weight: 600 !important;
     }
-    /* v7-left-collapsible-admin-panel */
+    /* v8-viewer-leave-monthly-summary */
 </style>
 """,
     unsafe_allow_html=True,
@@ -711,7 +703,6 @@ if uploaded_zip and os.path.exists(uploaded_zip):
         attendance_df[["Status", "Reviewed By"]] = attendance_df.apply(_apply_status, axis=1)
         attendance_df = _apply_approved_leaves_to_df(attendance_df, approved_leave_lookup)
 
-# Top button bar (Hide / Show Left Panel)
 btn_label = "« Hide Admin Panel" if st.session_state.admin_panel_open else "» Show Admin Panel"
 top_bar_l, top_bar_r = st.columns([2.2, 7.8])
 with top_bar_l:
@@ -719,7 +710,6 @@ with top_bar_l:
         st.session_state.admin_panel_open = not st.session_state.admin_panel_open
         st.rerun()
 
-# Collapsible Left Panel + Main Dashboard
 if st.session_state.admin_panel_open:
     side_col, main_col = st.columns([2.5, 7.5], gap="large")
     with side_col:
@@ -825,18 +815,139 @@ with main_col:
             else:
                 st.button("Download Daily CSV", disabled=True, use_container_width=True)
 
+    # Monthly Attendance Summary
+    with st.container(border=True):
+        m_hdr_l, m_hdr_r = st.columns([7, 3])
+        months = sorted({d[:7] for d in dates if len(d) >= 7}, reverse=True) or [date.today().strftime("%Y-%m")]
+        with m_hdr_l:
+            st.markdown("**Monthly Attendance Summary**  \n<span style='color:#64748B;font-size:12.5px;'>Employee-wise monthly breakdown & evidence %</span>", unsafe_allow_html=True)
+        with m_hdr_r:
+            selected_month = st.selectbox("Select Month", months, label_visibility="collapsed")
+
+        monthly_df = _build_monthly_summary(attendance_df, selected_month)
+        if monthly_df.empty:
+            st.info(f"No monthly records found for {selected_month}.")
+        else:
+            st.dataframe(monthly_df, use_container_width=True, hide_index=True)
+            st.download_button(
+                "↓ Export Monthly CSV",
+                data=monthly_df.to_csv(index=False).encode("utf-8"),
+                file_name=f"monthly_attendance_{selected_month}.csv",
+                mime="text/csv",
+            )
+
+    # Attendance Review & Leave Requests (Viewer Submit + Admin Approve/Reject)
     with st.container(border=True):
         st.markdown("**Attendance Review & Leave Requests**")
+        emp_choices = sorted(attendance_df["Employee"].dropna().astype(str).unique()) if (not attendance_df.empty and "Employee" in attendance_df.columns) else []
+        default_emp = st.session_state.get("employee_name") or (emp_choices[0] if emp_choices else current_user)
+
         tab_att, tab_lv = st.tabs(["Attendance Review Requests", "Half-Day / Multi-Day Leave Requests"])
         with tab_att:
+            with st.form("submit_att_review_form"):
+                c1, c2, c3 = st.columns([2, 1.5, 2.5])
+                with c1:
+                    req_emp = st.selectbox("Employee", options=emp_choices or [default_emp])
+                with c2:
+                    req_date = st.date_input("Date", value=date.fromisoformat(selected_date) if re.match(r"^\d{4}-\d{2}-\d{2}$", str(selected_date)) else date.today())
+                with c3:
+                    req_note = st.text_input("Reason / Note (e.g., selfie uploaded in group)")
+                if st.form_submit_button("Submit Review Request", type="primary"):
+                    attendance_requests.append(
+                        {
+                            "employee": req_emp,
+                            "date": req_date.isoformat(),
+                            "reason": (req_note or "").strip() or "Requested attendance review",
+                            "status": "Pending",
+                            "submitted_by": current_user,
+                            "action_by": "",
+                        }
+                    )
+                    _save_json_list(att_req_path, attendance_requests)
+                    st.success("Attendance review request submitted.")
+                    st.rerun()
+
             vis_a = attendance_requests if is_admin else [r for r in attendance_requests if r.get("submitted_by") == current_user]
             if vis_a:
                 st.dataframe(pd.DataFrame(vis_a[-MAX_REQUEST_ROWS:]), use_container_width=True, hide_index=True)
+                if is_admin:
+                    pending_indices = [i for i, r in enumerate(attendance_requests) if r.get("status") == "Pending"]
+                    if pending_indices:
+                        sel_idx = st.selectbox("Select Pending Review Request", pending_indices, format_func=lambda i: f"#{i+1} · {attendance_requests[i].get('employee')} ({attendance_requests[i].get('date')})")
+                        a1, a2 = st.columns(2)
+                        with a1:
+                            if st.button("Mark Reviewed", key="approve_att_req"):
+                                r_item = attendance_requests[sel_idx]
+                                r_item["status"] = "Reviewed"
+                                r_item["action_by"] = current_user
+                                _save_json_list(att_req_path, attendance_requests)
+                                rev_key = f"{r_item.get('date')}|{_normalize_emp_key(str(r_item.get('employee')))}"
+                                reviewed_map[rev_key] = {"reviewed_by": current_user, "date": r_item.get("date")}
+                                _save_json_dict(reviewed_path, reviewed_map)
+                                st.rerun()
+                        with a2:
+                            if st.button("Reject Request", key="reject_att_req"):
+                                attendance_requests[sel_idx]["status"] = "Rejected"
+                                attendance_requests[sel_idx]["action_by"] = current_user
+                                _save_json_list(att_req_path, attendance_requests)
+                                st.rerun()
             else:
                 st.info("No requests.")
+
         with tab_lv:
+            with st.form("submit_leave_form"):
+                l1, l2, l3, l4 = st.columns([2, 1.5, 1.5, 2])
+                with l1:
+                    lv_emp = st.selectbox("Employee", options=emp_choices or [default_emp], key="lv_emp")
+                with l2:
+                    lv_type = st.selectbox("Leave Type", ["Half Day", "Full Day", "Multi-Day Leave"])
+                with l3:
+                    lv_start = st.date_input("Start Date", value=date.today(), key="lv_start")
+                with l4:
+                    lv_end = st.date_input("End Date", value=date.today(), key="lv_end")
+                lv_reason = st.text_input("Reason", key="lv_reason")
+                if st.form_submit_button("Apply Leave", type="primary"):
+                    if lv_type == "Half Day":
+                        lv_end = lv_start
+                        days_val = 0.5
+                    else:
+                        days_val = max(1, (lv_end - lv_start).days + 1)
+                    leave_requests.append(
+                        {
+                            "employee": lv_emp,
+                            "leave_type": lv_type,
+                            "start_date": lv_start.isoformat(),
+                            "end_date": lv_end.isoformat(),
+                            "days": days_val,
+                            "reason": (lv_reason or "").strip() or lv_type,
+                            "status": "Pending",
+                            "submitted_by": current_user,
+                            "action_by": "",
+                        }
+                    )
+                    _save_json_list(leave_req_path, leave_requests)
+                    st.success("Leave request submitted.")
+                    st.rerun()
+
             vis_l = leave_requests if is_admin else [r for r in leave_requests if r.get("submitted_by") == current_user]
             if vis_l:
                 st.dataframe(pd.DataFrame(vis_l[-MAX_REQUEST_ROWS:]), use_container_width=True, hide_index=True)
+                if is_admin:
+                    pending_lv = [i for i, r in enumerate(leave_requests) if r.get("status") == "Pending"]
+                    if pending_lv:
+                        sel_lv = st.selectbox("Select Pending Leave", pending_lv, format_func=lambda i: f"#{i+1} · {leave_requests[i].get('employee')} ({leave_requests[i].get('leave_type')}: {leave_requests[i].get('start_date')} → {leave_requests[i].get('end_date')})")
+                        b1, b2 = st.columns(2)
+                        with b1:
+                            if st.button("Approve Leave", key="approve_lv_req"):
+                                leave_requests[sel_lv]["status"] = "Approved"
+                                leave_requests[sel_lv]["action_by"] = current_user
+                                _save_json_list(leave_req_path, leave_requests)
+                                st.rerun()
+                        with b2:
+                            if st.button("Reject Leave", key="reject_lv_req"):
+                                leave_requests[sel_lv]["status"] = "Rejected"
+                                leave_requests[sel_lv]["action_by"] = current_user
+                                _save_json_list(leave_req_path, leave_requests)
+                                st.rerun()
             else:
                 st.info("No leave requests.")
