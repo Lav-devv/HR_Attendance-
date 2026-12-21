@@ -1,11 +1,12 @@
 import os
 import re
 import json
+import time
 import base64
 import hashlib
 import zipfile
 import inspect
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import urllib.request
 import urllib.error
 import pandas as pd
@@ -30,6 +31,9 @@ ADMIN_ACCOUNTS_FALLBACK_FILE = os.path.join("workspaces", "_auth_admins.json")
 MAX_ZIP_MB = 50
 MAX_PROOF_MB = 15
 MAX_REQUEST_ROWS = 100
+
+# Shift: 9:00 AM entry, grace till 9:30 AM; after 9:30 AM = Late
+SHIFT_CUTOFF_MINUTES = 9 * 60 + 30
 
 st.set_page_config(
     page_title="TechNaka Attendance Analyzer",
@@ -86,8 +90,7 @@ def _save_request_proof(uploaded_file, prefix: str) -> str:
         return ""
     os.makedirs(REQUEST_UPLOADS_DIR, exist_ok=True)
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", uploaded_file.name or "proof")
-    stamp = date.today().isoformat()
-    fname = f"{prefix}_{stamp}_{safe_name}"
+    fname = f"{prefix}_{date.today().isoformat()}_{int(time.time())}_{safe_name}"
     out_path = os.path.join(REQUEST_UPLOADS_DIR, fname)
     with open(out_path, "wb") as f:
         f.write(uploaded_file.getbuffer())
@@ -182,6 +185,47 @@ def _authenticate_safe(username: str, password: str) -> tuple[bool, dict | None]
 
 def _normalize_emp_key(name: str) -> str:
     return re.sub(r"\s+", " ", (name or "").strip()).lower()
+
+
+def _parse_time_to_minutes(time_val) -> int | None:
+    if time_val is None:
+        return None
+    s = str(time_val).strip()
+    if not s or s == "—":
+        return None
+    s = s.replace("\u202f", " ").replace("\xa0", " ").strip()
+    formats = [
+        "%I:%M:%S %p",
+        "%I:%M %p",
+        "%H:%M:%S",
+        "%H:%M",
+    ]
+    for fmt in formats:
+        try:
+            dt = datetime.strptime(s.upper(), fmt)
+            return dt.hour * 60 + dt.minute
+        except ValueError:
+            continue
+    m = re.search(r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?", s, flags=re.IGNORECASE)
+    if not m:
+        return None
+    hr = int(m.group(1))
+    mn = int(m.group(2))
+    ampm = (m.group(4) or "").upper()
+    if ampm == "PM" and hr != 12:
+        hr += 12
+    elif ampm == "AM" and hr == 12:
+        hr = 0
+    if hr > 23 or mn > 59:
+        return None
+    return hr * 60 + mn
+
+
+def _compute_punctuality(time_val) -> str:
+    mins = _parse_time_to_minutes(time_val)
+    if mins is None:
+        return "Unknown"
+    return "Late" if mins > SHIFT_CUTOFF_MINUTES else "On time"
 
 
 def _expand_date_range(start_d: date, end_d: date) -> list[str]:
@@ -295,7 +339,7 @@ def _sync_zip_to_github(zip_bytes: bytes, uploaded_by: str, actor_role: str) -> 
     repo = _get_secret_or_env("GITHUB_REPO")
     branch = _get_secret_or_env("GITHUB_BRANCH") or "main"
     if not token or not repo:
-        return False, "Saved locally in workspace."
+        return False, "Saved locally in workspace (reflected immediately)."
     api_url = f"https://api.github.com/repos/{repo}/contents/{REPO_SHARED_ZIP_PATH}"
     headers = {
         "Authorization": f"Bearer {token}",
@@ -334,25 +378,22 @@ def _sync_zip_to_github(zip_bytes: bytes, uploaded_by: str, actor_role: str) -> 
 
 
 def _resolve_active_zip(primary_workspace_zip: str, shared_zip_path: str) -> str | None:
-    if os.path.exists(shared_zip_path):
-        return shared_zip_path
-    if os.path.exists(primary_workspace_zip):
-        os.makedirs(os.path.dirname(shared_zip_path), exist_ok=True)
-        with open(primary_workspace_zip, "rb") as src, open(shared_zip_path, "wb") as dst:
-            dst.write(src.read())
-        return shared_zip_path
+    candidates = [shared_zip_path, primary_workspace_zip]
     for adm in _list_admins_safe():
-        adm_zip = os.path.join(auth.get_user_workspace(adm), SHARED_ZIP_FILENAME)
-        if os.path.exists(adm_zip):
-            os.makedirs(os.path.dirname(shared_zip_path), exist_ok=True)
-            with open(adm_zip, "rb") as src, open(shared_zip_path, "wb") as dst:
-                dst.write(src.read())
-            return shared_zip_path
-    return None
+        candidates.append(os.path.join(auth.get_user_workspace(adm), SHARED_ZIP_FILENAME))
+    existing = [p for p in candidates if p and os.path.exists(p)]
+    if not existing:
+        return None
+    newest = max(existing, key=lambda p: os.path.getmtime(p))
+    if newest != shared_zip_path:
+        os.makedirs(os.path.dirname(shared_zip_path), exist_ok=True)
+        with open(newest, "rb") as src, open(shared_zip_path, "wb") as dst:
+            dst.write(src.read())
+    return shared_zip_path
 
 
 @st.cache_data(show_spinner=False)
-def _load_parsed_attendance_cached(zip_path: str, zip_mtime: float, zip_size: int, emp_mtime: float, workspace_dir: str):
+def _load_parsed_attendance_cached(zip_path: str, zip_mtime_ns: int, zip_size: int, emp_mtime_ns: int, workspace_dir: str):
     with zipfile.ZipFile(zip_path, "r") as z:
         all_files = [n for n in z.namelist() if not n.startswith("__MACOSX/") and not n.endswith("/")]
         txt_files = [n for n in all_files if n.lower().endswith(".txt")]
@@ -462,23 +503,42 @@ def _render_admin_panel_controls(
         st.info("View-only access: ZIP/CSV uploads and admin account controls are restricted to admins.")
         return
 
-    emp_upload = st.file_uploader("Upload Employees (.csv)", type=["csv"], key=f"{prefix}_emp_csv")
+    emp_seq = st.session_state.get("emp_upload_seq", 0)
+    emp_upload = st.file_uploader("Upload Employees (.csv)", type=["csv"], key=f"{prefix}_emp_csv_{emp_seq}")
     if emp_upload is not None:
-        with open(private_emp_path, "wb") as f:
-            f.write(emp_upload.getbuffer())
-        st.cache_data.clear()
-        st.success("Saved employees.csv")
+        emp_sig = hashlib.sha256(emp_upload.getvalue()).hexdigest()
+        if st.session_state.get("last_emp_sig") != emp_sig:
+            os.makedirs(os.path.dirname(private_emp_path), exist_ok=True)
+            with open(private_emp_path, "wb") as f:
+                f.write(emp_upload.getvalue())
+            os.utime(private_emp_path, None)
+            st.session_state.last_emp_sig = emp_sig
+            st.session_state.emp_upload_seq = emp_seq + 1
+            st.cache_data.clear()
+            st.rerun()
 
-    zip_file_input = st.file_uploader("Upload Attendance (.zip)", type=["zip"], key=f"{prefix}_att_zip")
-    if zip_file_input is not None and zip_file_input.size <= MAX_ZIP_MB * 1024 * 1024:
-        zip_bytes = zip_file_input.getbuffer().tobytes()
-        with open(uploaded_zip_path, "wb") as f:
-            f.write(zip_bytes)
-        with open(user_zip_path, "wb") as uf:
-            uf.write(zip_bytes)
-        st.cache_data.clear()
-        ok_sync, msg_sync = _sync_zip_to_github(zip_bytes, current_user, current_role)
-        (st.success if ok_sync else st.info)(msg_sync)
+    zip_seq = st.session_state.get("zip_upload_seq", 0)
+    zip_file_input = st.file_uploader("Upload Attendance (.zip)", type=["zip"], key=f"{prefix}_att_zip_{zip_seq}")
+    if zip_file_input is not None:
+        if zip_file_input.size > MAX_ZIP_MB * 1024 * 1024:
+            st.error(f"ZIP exceeds {MAX_ZIP_MB} MB limit.")
+        else:
+            zip_bytes = zip_file_input.getvalue()
+            zip_sig = hashlib.sha256(zip_bytes).hexdigest()
+            if st.session_state.get("last_zip_sig") != zip_sig:
+                os.makedirs(os.path.dirname(uploaded_zip_path), exist_ok=True)
+                os.makedirs(os.path.dirname(user_zip_path), exist_ok=True)
+                with open(uploaded_zip_path, "wb") as f:
+                    f.write(zip_bytes)
+                with open(user_zip_path, "wb") as uf:
+                    uf.write(zip_bytes)
+                os.utime(uploaded_zip_path, None)
+                os.utime(user_zip_path, None)
+                st.session_state.last_zip_sig = zip_sig
+                st.session_state.zip_upload_seq = zip_seq + 1
+                st.cache_data.clear()
+                _sync_zip_to_github(zip_bytes, current_user, current_role)
+                st.rerun()
 
     st.markdown("---")
     st.markdown("**Create Another Admin Account**")
@@ -632,7 +692,7 @@ st.markdown(
         background: #0F2942 !important; color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important;
         border: none !important; border-radius: 8px !important; font-weight: 600 !important;
     }
-    /* v11-requester-name-proof-uploads-html-requests */
+    /* v12-strict-930-cutoff-media-review-instant-zip */
 </style>
 """,
     unsafe_allow_html=True,
@@ -736,8 +796,10 @@ uploaded_zip = _resolve_active_zip(user_zip_path, uploaded_zip_path)
 attendance_df = pd.DataFrame()
 if uploaded_zip and os.path.exists(uploaded_zip):
     zip_stat = os.stat(uploaded_zip)
-    emp_mtime = os.path.getmtime(private_emp_path) if os.path.exists(private_emp_path) else 0.0
-    raw_att_df, parse_err = _load_parsed_attendance_cached(uploaded_zip, zip_stat.st_mtime, zip_stat.st_size, emp_mtime, data_workspace)
+    emp_mtime_ns = os.stat(private_emp_path).st_mtime_ns if os.path.exists(private_emp_path) else 0
+    raw_att_df, parse_err = _load_parsed_attendance_cached(
+        uploaded_zip, zip_stat.st_mtime_ns, zip_stat.st_size, emp_mtime_ns, data_workspace
+    )
     if parse_err:
         st.warning(parse_err)
     elif not raw_att_df.empty:
@@ -746,22 +808,20 @@ if uploaded_zip and os.path.exists(uploaded_zip):
             f"{k.split('|', 1)[0].strip()}|{_normalize_emp_key(k.split('|', 1)[1])}": v
             for k, v in reviewed_map.items() if "|" in k
         }
-        open_req_keys = {
-            f"{str(r.get('date')).strip()}|{_normalize_emp_key(str(r.get('employee')))}"
-            for r in attendance_requests if r.get("status") == "Pending"
-        }
 
-        def _apply_status(row):
+        def _apply_status_and_punctuality(row):
             key = f"{str(row['Date']).strip()}|{_normalize_emp_key(str(row['Employee']))}"
+            has_media = bool(row.get("Has Media", False)) if "Has Media" in row else False
+            punct = _compute_punctuality(row.get("Time", ""))
             if key in normalized_reviewed:
                 entry = normalized_reviewed[key]
                 reviewer = entry.get("reviewed_by", "Admin") if isinstance(entry, dict) else "Admin"
-                return pd.Series(["Reviewed", reviewer])
-            if key in open_req_keys:
-                return pd.Series(["Pending review", ""])
-            return pd.Series([row.get("Status", "Present"), ""])
+                return pd.Series(["Reviewed", reviewer, punct])
+            if not has_media:
+                return pd.Series(["Pending review", "", punct])
+            return pd.Series(["Present", "", punct])
 
-        attendance_df[["Status", "Reviewed By"]] = attendance_df.apply(_apply_status, axis=1)
+        attendance_df[["Status", "Reviewed By", "Punctuality"]] = attendance_df.apply(_apply_status_and_punctuality, axis=1)
         attendance_df = _apply_approved_leaves_to_df(attendance_df, approved_leave_lookup)
 
 btn_label = "« Hide Admin Panel" if st.session_state.admin_panel_open else "» Show Admin Panel"
@@ -796,7 +856,7 @@ with main_col:
     with head_l:
         st.markdown("<div class='tn-kicker'>HR / Daily Tracking</div>", unsafe_allow_html=True)
         st.markdown("<div class='tn-h1'>Daily Attendance Dashboard</div>", unsafe_allow_html=True)
-        st.markdown("<div class='tn-sub'>Track check-ins, verify attendance and share daily reports.</div>", unsafe_allow_html=True)
+        st.markdown("<div class='tn-sub'>9:00 AM entry · grace till 9:30 AM · selfie/geotag required for Present.</div>", unsafe_allow_html=True)
 
     dates = sorted(attendance_df["Date"].astype(str).unique(), reverse=True) if not attendance_df.empty and "Date" in attendance_df.columns else [date.today().isoformat()]
     with head_r:
@@ -805,8 +865,8 @@ with main_col:
 
     day_df = attendance_df[attendance_df["Date"].astype(str) == str(selected_date)].copy() if not attendance_df.empty else pd.DataFrame()
     total_cnt = len(day_df)
-    on_time_cnt = int(day_df["Status"].isin(["Present", "Reviewed", "Approved Leave", "Half Day"]).sum()) if not day_df.empty else 0
-    late_cnt = int((day_df["Status"] == "Late").sum()) if not day_df.empty else 0
+    on_time_cnt = int((day_df["Punctuality"] == "On time").sum()) if (not day_df.empty and "Punctuality" in day_df.columns) else 0
+    late_cnt = int((day_df["Punctuality"] == "Late").sum()) if (not day_df.empty and "Punctuality" in day_df.columns) else 0
     pending_cnt = int((day_df["Status"] == "Pending review").sum()) if not day_df.empty else 0
     evidence_cnt = int(day_df["Has Media"].astype(bool).sum()) if (not day_df.empty and "Has Media" in day_df.columns) else 0
 
@@ -814,9 +874,9 @@ with main_col:
         f"""
 <div class="kpi-grid">
   <div class="kpi-card"><div class="kpi-top"><span>Recorded check-ins</span><span class="kpi-icon" style="background:#EFF6FF;color:#2563EB;">☰</span></div><div class="kpi-num">{total_cnt}</div><div class="kpi-hint">Records for selected date</div></div>
-  <div class="kpi-card"><div class="kpi-top"><span>On time</span><span class="kpi-icon" style="background:#ECFDF5;color:#059669;">✓</span></div><div class="kpi-num">{on_time_cnt}</div><div class="kpi-hint">Illustrative 9 AM cutoff</div></div>
-  <div class="kpi-card"><div class="kpi-top"><span>Late</span><span class="kpi-icon" style="background:#FFFBEB;color:#D97706;">◔</span></div><div class="kpi-num">{late_cnt}</div><div class="kpi-hint">After scheduled start</div></div>
-  <div class="kpi-card"><div class="kpi-top"><span>Pending review</span><span class="kpi-icon" style="background:#EEF2FF;color:#4F46E5;">!</span></div><div class="kpi-num">{pending_cnt}</div><div class="kpi-hint">Evidence needs review</div></div>
+  <div class="kpi-card"><div class="kpi-top"><span>On time</span><span class="kpi-icon" style="background:#ECFDF5;color:#059669;">✓</span></div><div class="kpi-num">{on_time_cnt}</div><div class="kpi-hint">At or before 9:30 AM</div></div>
+  <div class="kpi-card"><div class="kpi-top"><span>Late</span><span class="kpi-icon" style="background:#FFFBEB;color:#D97706;">◔</span></div><div class="kpi-num">{late_cnt}</div><div class="kpi-hint">After 9:30 AM cutoff</div></div>
+  <div class="kpi-card"><div class="kpi-top"><span>Pending review</span><span class="kpi-icon" style="background:#EEF2FF;color:#4F46E5;">!</span></div><div class="kpi-num">{pending_cnt}</div><div class="kpi-hint">Missing selfie / geotag</div></div>
   <div class="kpi-card"><div class="kpi-top"><span>Evidence verified</span><span class="kpi-icon" style="background:#ECFDF5;color:#059669;">✓</span></div><div class="kpi-num">{evidence_cnt}</div><div class="kpi-hint">Selfie / geotag available</div></div>
 </div>
 """,
@@ -841,9 +901,9 @@ with main_col:
             else:
                 view_df = day_df.copy()
                 if filter_choice == "On time":
-                    view_df = view_df[view_df["Status"].isin(["Present", "Reviewed", "Approved Leave", "Half Day"])]
+                    view_df = view_df[view_df["Punctuality"] == "On time"]
                 elif filter_choice == "Late":
-                    view_df = view_df[view_df["Status"] == "Late"]
+                    view_df = view_df[view_df["Punctuality"] == "Late"]
                 elif filter_choice == "Pending review":
                     view_df = view_df[view_df["Status"] == "Pending review"]
 
@@ -852,11 +912,25 @@ with main_col:
                     emp = str(r.get("Employee", ""))
                     tm = str(r.get("Time", "—"))
                     st_val = str(r.get("Status", "Present"))
+                    punct_val = str(r.get("Punctuality", _compute_punctuality(tm)))
                     reviewer_val = str(r.get("Reviewed By", "") or "—")
                     has_media = bool(r.get("Has Media", False)) if "Has Media" in r else False
-                    punct_pill = _pill_html("Late", "warn") if st_val == "Late" else _pill_html("On time", "ok")
+
+                    if punct_val == "Late":
+                        punct_pill = _pill_html("Late", "warn")
+                    elif punct_val == "On time":
+                        punct_pill = _pill_html("On time", "ok")
+                    else:
+                        punct_pill = _pill_html("Unknown", "info")
+
                     ev_pill = _pill_html("Verified", "ok") if has_media else _pill_html("Missing", "bad")
-                    rev_pill = _pill_html("Pending", "info") if st_val == "Pending review" else _pill_html(st_val, "ok")
+                    if st_val == "Pending review":
+                        rev_pill = _pill_html("Pending review", "info")
+                    elif st_val in ("Reviewed", "Approved Leave", "Half Day"):
+                        rev_pill = _pill_html(st_val, "ok")
+                    else:
+                        rev_pill = _pill_html("Present", "ok")
+
                     rows_html.append(
                         f"<tr><td><input type='checkbox'/></td><td><b>{emp}</b></td><td>{tm}</td>"
                         f"<td>{punct_pill}</td><td>{ev_pill}</td><td>{rev_pill}</td><td>{reviewer_val}</td></tr>"
@@ -957,6 +1031,7 @@ with main_col:
 
         tab_att, tab_lv = st.tabs(["Attendance Review Requests", "Half-Day / Multi-Day Leave Requests"])
         with tab_att:
+            req_proof = st.file_uploader("Upload Proof (Image / PDF)", type=["png", "jpg", "jpeg", "pdf"], key="att_req_proof")
             with st.form("submit_att_review_form"):
                 c1, c2, c3 = st.columns([2, 1.5, 2.5])
                 with c1:
@@ -965,11 +1040,7 @@ with main_col:
                     req_date = st.date_input("Date", value=date.fromisoformat(selected_date) if re.match(r"^\d{4}-\d{2}-\d{2}$", str(selected_date)) else date.today())
                 with c3:
                     req_who = st.text_input("Who is raising this request? (Your Name)", value=default_emp)
-                r_note_col, r_file_col = st.columns([3.5, 2.5])
-                with r_note_col:
-                    req_note = st.text_input("Reason / Note (e.g., selfie uploaded in group)")
-                with r_file_col:
-                    req_proof = st.file_uploader("Upload Proof (Image / PDF)", type=["png", "jpg", "jpeg", "pdf"], key="att_req_proof")
+                req_note = st.text_input("Reason / Note (e.g., selfie uploaded in group)")
                 if st.form_submit_button("Submit Review Request", type="primary"):
                     saved_proof = _save_request_proof(req_proof, "att")
                     attendance_requests.append(
@@ -1017,6 +1088,7 @@ with main_col:
                             st.rerun()
 
         with tab_lv:
+            lv_proof = st.file_uploader("Upload Supporting Doc", type=["png", "jpg", "jpeg", "pdf"], key="lv_req_proof")
             with st.form("submit_leave_form"):
                 l1, l2, l3, l4 = st.columns([2, 1.5, 1.5, 2])
                 with l1:
@@ -1027,13 +1099,11 @@ with main_col:
                     lv_start = st.date_input("Start Date", value=date.today(), key="lv_start")
                 with l4:
                     lv_end = st.date_input("End Date", value=date.today(), key="lv_end")
-                lv_who_col, lv_reason_col, lv_file_col = st.columns([2, 2.5, 2])
+                lv_who_col, lv_reason_col = st.columns([2.5, 4.5])
                 with lv_who_col:
                     lv_who = st.text_input("Who is raising this request?", value=default_emp, key="lv_who")
                 with lv_reason_col:
                     lv_reason = st.text_input("Reason", key="lv_reason")
-                with lv_file_col:
-                    lv_proof = st.file_uploader("Upload Supporting Doc", type=["png", "jpg", "jpeg", "pdf"], key="lv_req_proof")
                 if st.form_submit_button("Apply Leave", type="primary"):
                     if lv_type == "Half Day":
                         lv_end = lv_start
