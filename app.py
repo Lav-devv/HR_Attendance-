@@ -187,6 +187,48 @@ def _normalize_emp_key(name: str) -> str:
     return re.sub(r"\s+", " ", (name or "").strip()).lower()
 
 
+def _row_has_media(row) -> bool:
+    for col in ("Has Media", "has_media", "Media", "media", "Attachment", "Evidence", "Selfie"):
+        if col in row and row[col] is not None:
+            val = row[col]
+            if isinstance(val, bool):
+                if val:
+                    return True
+            elif isinstance(val, (int, float)):
+                if val > 0:
+                    return True
+            else:
+                s = str(val).strip().lower()
+                if s in ("true", "1", "yes", "y", "verified", "present", "attached"):
+                    return True
+                if s and s not in ("false", "0", "no", "n", "none", "nan", "missing", "—"):
+                    return True
+
+    for col in ("Message", "Raw Message", "Text", "Content"):
+        if col in row and row[col]:
+            txt = str(row[col]).lower()
+            if any(
+                tok in txt
+                for tok in (
+                    "<media omitted>",
+                    "image omitted",
+                    "video omitted",
+                    "img-",
+                    "vid-",
+                    "stk-",
+                    "ptt-",
+                    "aud-",
+                    "gps",
+                    "maps.google",
+                    "location:",
+                    "lat:",
+                    "lng:",
+                )
+            ):
+                return True
+    return False
+
+
 def _parse_time_to_minutes(time_val) -> int | None:
     if time_val is None:
         return None
@@ -692,7 +734,7 @@ st.markdown(
         background: #0F2942 !important; color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important;
         border: none !important; border-radius: 8px !important; font-weight: 600 !important;
     }
-    /* v12-strict-930-cutoff-media-review-instant-zip */
+    /* v13-media-sync-fix */
 </style>
 """,
     unsafe_allow_html=True,
@@ -811,17 +853,19 @@ if uploaded_zip and os.path.exists(uploaded_zip):
 
         def _apply_status_and_punctuality(row):
             key = f"{str(row['Date']).strip()}|{_normalize_emp_key(str(row['Employee']))}"
-            has_media = bool(row.get("Has Media", False)) if "Has Media" in row else False
+            has_media = _row_has_media(row)
             punct = _compute_punctuality(row.get("Time", ""))
             if key in normalized_reviewed:
                 entry = normalized_reviewed[key]
                 reviewer = entry.get("reviewed_by", "Admin") if isinstance(entry, dict) else "Admin"
-                return pd.Series(["Reviewed", reviewer, punct])
+                return pd.Series(["Reviewed", reviewer, punct, has_media])
             if not has_media:
-                return pd.Series(["Pending review", "", punct])
-            return pd.Series(["Present", "", punct])
+                return pd.Series(["Pending review", "", punct, False])
+            return pd.Series(["Present", "", punct, True])
 
-        attendance_df[["Status", "Reviewed By", "Punctuality"]] = attendance_df.apply(_apply_status_and_punctuality, axis=1)
+        attendance_df[["Status", "Reviewed By", "Punctuality", "Has Media"]] = attendance_df.apply(
+            _apply_status_and_punctuality, axis=1
+        )
         attendance_df = _apply_approved_leaves_to_df(attendance_df, approved_leave_lookup)
 
 btn_label = "« Hide Admin Panel" if st.session_state.admin_panel_open else "» Show Admin Panel"
