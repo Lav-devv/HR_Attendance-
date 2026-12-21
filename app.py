@@ -229,6 +229,20 @@ def _row_has_media(row) -> bool:
     return False
 
 
+def _parse_verified_employees_from_summary(summary_text: str) -> set[str]:
+    verified = set()
+    if not summary_text:
+        return verified
+    for line in str(summary_text).splitlines():
+        low = line.lower()
+        if "verified" in low or "📷" in line:
+            clean = re.sub(r"^\s*[-*•]+\s*", "", line)
+            emp = clean.split(":", 1)[0].strip()
+            if emp:
+                verified.add(_normalize_emp_key(emp))
+    return verified
+
+
 def _parse_time_to_minutes(time_val) -> int | None:
     if time_val is None:
         return None
@@ -734,7 +748,7 @@ st.markdown(
         background: #0F2942 !important; color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important;
         border: none !important; border-radius: 8px !important; font-weight: 600 !important;
     }
-    /* v13-media-sync-fix */
+    /* v14-summary-media-sync */
 </style>
 """,
     unsafe_allow_html=True,
@@ -908,6 +922,22 @@ with main_col:
         selected_date = st.selectbox("Select Date", dates, label_visibility="collapsed")
 
     day_df = attendance_df[attendance_df["Date"].astype(str) == str(selected_date)].copy() if not attendance_df.empty else pd.DataFrame()
+    summary_text = (
+        generate_shareable_report(day_df, selected_date)
+        if not day_df.empty
+        else f"ATTENDANCE REPORT | {selected_date}\nNo records available."
+    )
+
+    if not day_df.empty:
+        verified_emps = _parse_verified_employees_from_summary(summary_text)
+        if verified_emps:
+            for idx, r in day_df.iterrows():
+                emp_key = _normalize_emp_key(str(r.get("Employee", "")))
+                if emp_key in verified_emps:
+                    day_df.at[idx, "Has Media"] = True
+                    if str(day_df.at[idx, "Status"]) == "Pending review":
+                        day_df.at[idx, "Status"] = "Present"
+
     total_cnt = len(day_df)
     on_time_cnt = int((day_df["Punctuality"] == "On time").sum()) if (not day_df.empty and "Punctuality" in day_df.columns) else 0
     late_cnt = int((day_df["Punctuality"] == "Late").sum()) if (not day_df.empty and "Punctuality" in day_df.columns) else 0
@@ -1008,7 +1038,6 @@ with main_col:
     with right_col:
         with st.container(border=True):
             st.markdown("**Daily Shareable Summary**  \n<span style='color:#64748B;font-size:12.5px;'>Ready to share with management</span>", unsafe_allow_html=True)
-            summary_text = generate_shareable_report(day_df, selected_date) if not day_df.empty else f"ATTENDANCE REPORT | {selected_date}\nNo records available."
             st.markdown(f"<div class='tn-summary-box'>{summary_text}</div>", unsafe_allow_html=True)
             _render_copy_button(summary_text, key_id="tnDailyCopyBtn")
 
