@@ -32,7 +32,6 @@ MAX_ZIP_MB = 50
 MAX_PROOF_MB = 15
 MAX_REQUEST_ROWS = 100
 
-# Strict phone-to-employee directory (last 10 digits -> display name)
 PHONE_TO_EMPLOYEE_MAP = {
     "9284206795": "Jayshri Waghmare",
     "9307769577": "Afreen Jahangir",
@@ -42,7 +41,6 @@ PHONE_TO_EMPLOYEE_MAP = {
     "7355056545": "Lav Kumar Pandey",
 }
 
-# Shift: 9:00 AM entry, grace till 9:30 AM; after 9:30 AM = Late
 SHIFT_CUTOFF_MINUTES = 9 * 60 + 30
 
 st.set_page_config(
@@ -496,6 +494,35 @@ def _resolve_active_zip(primary_workspace_zip: str, shared_zip_path: str) -> str
     return shared_zip_path
 
 
+def _fallback_attendance_from_chat(chat_df: pd.DataFrame) -> pd.DataFrame:
+    df = chat_df.copy()
+    sender_col = next((c for c in ("Employee", "Sender", "Author", "Name") if c in df.columns), None)
+    if sender_col and sender_col != "Employee":
+        df["Employee"] = df[sender_col]
+    elif "Employee" not in df.columns:
+        df["Employee"] = "Unknown"
+
+    if "Date" not in df.columns:
+        if "Timestamp" in df.columns:
+            ts = pd.to_datetime(df["Timestamp"], errors="coerce")
+            df["Date"] = ts.dt.strftime("%Y-%m-%d")
+        else:
+            df["Date"] = date.today().isoformat()
+
+    if "Time" not in df.columns:
+        if "Timestamp" in df.columns:
+            ts = pd.to_datetime(df["Timestamp"], errors="coerce")
+            df["Time"] = ts.dt.strftime("%I:%M:%S %p")
+        else:
+            df["Time"] = "—"
+
+    df = df.dropna(subset=["Date"]).sort_values(["Date", "Employee", "Time"])
+    first_df = df.groupby(["Date", "Employee"], as_index=False).first()
+    if "Status" not in first_df.columns:
+        first_df["Status"] = "Present"
+    return first_df
+
+
 @st.cache_data(show_spinner=False)
 def _load_parsed_attendance_cached(zip_path: str, zip_mtime_ns: int, zip_size: int, emp_mtime_ns: int, workspace_dir: str):
     with zipfile.ZipFile(zip_path, "r") as z:
@@ -513,12 +540,20 @@ def _load_parsed_attendance_cached(zip_path: str, zip_mtime_ns: int, zip_size: i
 
     chat_df = _apply_phone_name_mapping(chat_df)
 
-    sig = inspect.signature(rules.apply_attendance_rules)
-    df = (
-        rules.apply_attendance_rules(chat_df, workspace_dir=workspace_dir)
-        if "workspace_dir" in sig.parameters
-        else rules.apply_attendance_rules(chat_df)
+    rule_fn = (
+        getattr(rules, "apply_attendance_rules", None)
+        or getattr(rules, "evaluate_attendance", None)
+        or getattr(rules, "process_attendance", None)
     )
+    if callable(rule_fn):
+        try:
+            sig = inspect.signature(rule_fn)
+            df = rule_fn(chat_df, workspace_dir=workspace_dir) if "workspace_dir" in sig.parameters else rule_fn(chat_df)
+        except Exception:
+            df = _fallback_attendance_from_chat(chat_df)
+    else:
+        df = _fallback_attendance_from_chat(chat_df)
+
     df = _apply_phone_name_mapping(df)
     return df, ""
 
