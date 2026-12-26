@@ -41,6 +41,29 @@ PHONE_TO_EMPLOYEE_MAP = {
     "7355056545": "Lav Kumar Pandey",
 }
 
+NAME_ALIAS_TO_EMPLOYEE_MAP = {
+    "jayshri waghmare": "Jayshri Waghmare",
+    "jaishree": "Jayshri Waghmare",
+    "jayshri": "Jayshri Waghmare",
+    "afreen jahangir": "Afreen Jahangir",
+    "afreen": "Afreen Jahangir",
+    "sumaira": "Afreen Jahangir",
+    "vishal kunthe": "Vishal Kunthe",
+    "vishal tn": "Vishal Kunthe",
+    "vishal": "Vishal Kunthe",
+    "shivam pandey": "Shivam Pandey",
+    "shivam tn": "Shivam Pandey",
+    "shivam": "Shivam Pandey",
+    "aditya ojha": "Aditya Ojha",
+    "aditya tyagi tn": "Aditya Ojha",
+    "aditya tyagi": "Aditya Ojha",
+    "aditya": "Aditya Ojha",
+    "lav kumar pandey": "Lav Kumar Pandey",
+    "lav pandey": "Lav Kumar Pandey",
+    "lav": "Lav Kumar Pandey",
+    "you": "Lav Kumar Pandey",
+}
+
 SHIFT_CUTOFF_MINUTES = 9 * 60 + 30
 
 st.set_page_config(
@@ -69,6 +92,10 @@ def _resolve_sender_display_name(sender_val) -> str:
     m = re.search(r"(?<!\d)(?:91)?([6-9]\d{9})(?!\d)", raw)
     if m and m.group(1) in PHONE_TO_EMPLOYEE_MAP and len(raw) <= 20:
         return PHONE_TO_EMPLOYEE_MAP[m.group(1)]
+
+    norm = re.sub(r"\s+", " ", raw).strip().lower()
+    if norm in NAME_ALIAS_TO_EMPLOYEE_MAP:
+        return NAME_ALIAS_TO_EMPLOYEE_MAP[norm]
 
     return raw
 
@@ -389,6 +416,7 @@ def _build_monthly_percentage_df(df: pd.DataFrame, selected_month: str) -> tuple
     if m_df.empty:
         return pd.DataFrame(), 0, ""
 
+    m_df["Employee"] = m_df["Employee"].map(_resolve_sender_display_name)
     unique_days = sorted(m_df["Date"].astype(str).unique())
     working_days = max(len(unique_days), int(m_df.groupby("Employee")["Date"].nunique().max()))
 
@@ -1014,6 +1042,8 @@ with main_col:
         selected_date = st.selectbox("Select Date", dates, label_visibility="collapsed")
 
     day_df = attendance_df[attendance_df["Date"].astype(str) == str(selected_date)].copy() if not attendance_df.empty else pd.DataFrame()
+    if not day_df.empty:
+        day_df["Employee"] = day_df["Employee"].map(_resolve_sender_display_name)
     summary_text = (
         generate_shareable_report(day_df, selected_date)
         if not day_df.empty
