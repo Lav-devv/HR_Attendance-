@@ -32,6 +32,16 @@ MAX_ZIP_MB = 50
 MAX_PROOF_MB = 15
 MAX_REQUEST_ROWS = 100
 
+# Default phone-to-employee directory (last 10 digits -> display name)
+PHONE_TO_EMPLOYEE_MAP = {
+    "9284206795": "Jayshri Waghmare",
+    "9307769577": "Afreen Jahangir",
+    "9225184110": "Vishal Kunthe",
+    "9225184109": "Shivam Pandey",
+    "9225184106": "Aditya Ojha",
+    "7355056545": "Lav Kumar Pandey",
+}
+
 # Shift: 9:00 AM entry, grace till 9:30 AM; after 9:30 AM = Late
 SHIFT_CUTOFF_MINUTES = 9 * 60 + 30
 
@@ -41,6 +51,47 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed",
 )
+
+
+def _normalize_phone_10(raw_value) -> str:
+    digits = re.sub(r"\D", "", str(raw_value or ""))
+    return digits[-10:] if len(digits) >= 10 else ""
+
+
+def _resolve_sender_display_name(sender_val) -> str:
+    raw = str(sender_val or "").strip()
+    if not raw:
+        return raw
+    last10 = _normalize_phone_10(raw)
+    alpha_chars = re.sub(r"[A-Za-z]", "", raw)
+    if last10 and not alpha_chars and last10 in PHONE_TO_EMPLOYEE_MAP:
+        return PHONE_TO_EMPLOYEE_MAP[last10]
+    return raw
+
+
+def _apply_phone_name_mapping(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    for col in ("Employee", "Sender", "Author", "Name"):
+        if col in out.columns:
+            out[col] = out[col].map(_resolve_sender_display_name)
+    return out
+
+
+def _ensure_default_employees_csv(emp_path: str) -> None:
+    if os.path.exists(emp_path):
+        return
+    folder = os.path.dirname(emp_path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    default_df = pd.DataFrame(
+        [
+            {"Employee": name, "Phone": phone}
+            for phone, name in PHONE_TO_EMPLOYEE_MAP.items()
+        ]
+    )
+    default_df.to_csv(emp_path, index=False)
 
 
 def _load_json_dict(path: str) -> dict:
@@ -239,7 +290,7 @@ def _parse_verified_employees_from_summary(summary_text: str) -> set[str]:
             clean = re.sub(r"^\s*[-*•]+\s*", "", line)
             emp = clean.split(":", 1)[0].strip()
             if emp:
-                verified.add(_normalize_emp_key(emp))
+                verified.add(_normalize_emp_key(_resolve_sender_display_name(emp)))
     return verified
 
 
@@ -300,7 +351,7 @@ def _build_approved_leave_lookup(leave_reqs: list[dict]) -> dict[tuple[str, str]
     for req in leave_reqs:
         if str(req.get("status", "")).strip() != "Approved":
             continue
-        emp_display = str(req.get("employee", "")).strip()
+        emp_display = _resolve_sender_display_name(str(req.get("employee", "")).strip())
         emp_norm = _normalize_emp_key(emp_display)
         if not emp_norm:
             continue
@@ -463,8 +514,11 @@ def _load_parsed_attendance_cached(zip_path: str, zip_mtime_ns: int, zip_size: i
     if chat_df.empty:
         return pd.DataFrame(), "Chat file opened, but no valid messages matched the date/time format."
 
+    chat_df = _apply_phone_name_mapping(chat_df)
+
     sig = inspect.signature(rules.apply_attendance_rules)
     df = rules.apply_attendance_rules(chat_df, workspace_dir=workspace_dir) if "workspace_dir" in sig.parameters else rules.apply_attendance_rules(chat_df)
+    df = _apply_phone_name_mapping(df)
     return df, ""
 
 
@@ -497,7 +551,7 @@ def _render_requests_html_table(rows: list[dict], kind: str = "att") -> None:
         return
     html_rows = []
     for i, r in enumerate(rows[-MAX_REQUEST_ROWS:], start=1):
-        emp = str(r.get("employee", ""))
+        emp = _resolve_sender_display_name(str(r.get("employee", "")))
         requester = str(r.get("requested_by_name") or r.get("submitted_by") or "—")
         status_val = str(r.get("status", "Pending"))
         reason = str(r.get("reason", ""))
@@ -837,6 +891,7 @@ data_workspace = SHARED_DATA_DIR
 user_workspace = auth.get_user_workspace(current_user)
 
 private_emp_path = os.path.join(data_workspace, "employees.csv")
+_ensure_default_employees_csv(private_emp_path)
 uploaded_zip_path = os.path.join(data_workspace, SHARED_ZIP_FILENAME)
 user_zip_path = os.path.join(user_workspace, SHARED_ZIP_FILENAME)
 reviewed_path = os.path.join(data_workspace, REVIEWED_FILE)
@@ -859,14 +914,15 @@ if uploaded_zip and os.path.exists(uploaded_zip):
     if parse_err:
         st.warning(parse_err)
     elif not raw_att_df.empty:
-        attendance_df = raw_att_df.copy()
+        attendance_df = _apply_phone_name_mapping(raw_att_df.copy())
         normalized_reviewed = {
-            f"{k.split('|', 1)[0].strip()}|{_normalize_emp_key(k.split('|', 1)[1])}": v
+            f"{k.split('|', 1)[0].strip()}|{_normalize_emp_key(_resolve_sender_display_name(k.split('|', 1)[1]))}": v
             for k, v in reviewed_map.items() if "|" in k
         }
 
         def _apply_status_and_punctuality(row):
-            key = f"{str(row['Date']).strip()}|{_normalize_emp_key(str(row['Employee']))}"
+            emp_disp = _resolve_sender_display_name(str(row["Employee"]))
+            key = f"{str(row['Date']).strip()}|{_normalize_emp_key(emp_disp)}"
             has_media = _row_has_media(row)
             punct = _compute_punctuality(row.get("Time", ""))
             if key in normalized_reviewed:
@@ -932,7 +988,7 @@ with main_col:
         verified_emps = _parse_verified_employees_from_summary(summary_text)
         if verified_emps:
             for idx, r in day_df.iterrows():
-                emp_key = _normalize_emp_key(str(r.get("Employee", "")))
+                emp_key = _normalize_emp_key(_resolve_sender_display_name(str(r.get("Employee", ""))))
                 if emp_key in verified_emps:
                     day_df.at[idx, "Has Media"] = True
                     if str(day_df.at[idx, "Status"]) == "Pending review":
@@ -983,7 +1039,7 @@ with main_col:
 
                 rows_html = []
                 for _, r in view_df.iterrows():
-                    emp = str(r.get("Employee", ""))
+                    emp = _resolve_sender_display_name(str(r.get("Employee", "")))
                     tm = str(r.get("Time", "—"))
                     st_val = str(r.get("Status", "Present"))
                     punct_val = str(r.get("Punctuality", _compute_punctuality(tm)))
@@ -1023,14 +1079,14 @@ with main_col:
                     with r1:
                         if st.button("Mark Selected as Reviewed", disabled=not selected_to_review, use_container_width=True):
                             for emp_name in selected_to_review:
-                                key = f"{selected_date}|{_normalize_emp_key(emp_name)}"
+                                key = f"{selected_date}|{_normalize_emp_key(_resolve_sender_display_name(emp_name))}"
                                 reviewed_map[key] = {"reviewed_by": current_user, "date": selected_date}
                             _save_json_dict(reviewed_path, reviewed_map)
                             st.rerun()
                     with r2:
                         if st.button("✓ Mark All Pending Today as Reviewed", disabled=not pending_emps, use_container_width=True):
                             for emp_name in pending_emps:
-                                key = f"{selected_date}|{_normalize_emp_key(emp_name)}"
+                                key = f"{selected_date}|{_normalize_emp_key(_resolve_sender_display_name(emp_name))}"
                                 reviewed_map[key] = {"reviewed_by": current_user, "date": selected_date}
                             _save_json_dict(reviewed_path, reviewed_map)
                             st.rerun()
@@ -1118,7 +1174,7 @@ with main_col:
                     saved_proof = _save_request_proof(req_proof, "att")
                     attendance_requests.append(
                         {
-                            "employee": req_emp,
+                            "employee": _resolve_sender_display_name(req_emp),
                             "requested_by_name": (req_who or "").strip() or current_user,
                             "date": req_date.isoformat(),
                             "reason": (req_note or "").strip() or "Requested attendance review",
@@ -1149,7 +1205,7 @@ with main_col:
                             r_item["status"] = "Reviewed"
                             r_item["action_by"] = current_user
                             _save_json_list(att_req_path, attendance_requests)
-                            rev_key = f"{r_item.get('date')}|{_normalize_emp_key(str(r_item.get('employee')))}"
+                            rev_key = f"{r_item.get('date')}|{_normalize_emp_key(_resolve_sender_display_name(str(r_item.get('employee'))))}"
                             reviewed_map[rev_key] = {"reviewed_by": current_user, "date": r_item.get("date")}
                             _save_json_dict(reviewed_path, reviewed_map)
                             st.rerun()
@@ -1186,7 +1242,7 @@ with main_col:
                     saved_lv_proof = _save_request_proof(lv_proof, "lv")
                     leave_requests.append(
                         {
-                            "employee": lv_emp,
+                            "employee": _resolve_sender_display_name(lv_emp),
                             "requested_by_name": (lv_who or "").strip() or current_user,
                             "leave_type": lv_type,
                             "start_date": lv_start.isoformat(),
