@@ -32,7 +32,7 @@ MAX_ZIP_MB = 50
 MAX_PROOF_MB = 15
 MAX_REQUEST_ROWS = 100
 
-# Default phone-to-employee directory (last 10 digits -> display name)
+# Strict phone-to-employee directory (last 10 digits -> display name)
 PHONE_TO_EMPLOYEE_MAP = {
     "9284206795": "Jayshri Waghmare",
     "9307769577": "Afreen Jahangir",
@@ -53,7 +53,7 @@ st.set_page_config(
 )
 
 
-def _normalize_phone_10(raw_value) -> str:
+def _extract_last10_phone(raw_value) -> str:
     digits = re.sub(r"\D", "", str(raw_value or ""))
     return digits[-10:] if len(digits) >= 10 else ""
 
@@ -62,10 +62,16 @@ def _resolve_sender_display_name(sender_val) -> str:
     raw = str(sender_val or "").strip()
     if not raw:
         return raw
-    last10 = _normalize_phone_10(raw)
+
+    last10 = _extract_last10_phone(raw)
     alpha_chars = re.sub(r"[A-Za-z]", "", raw)
     if last10 and not alpha_chars and last10 in PHONE_TO_EMPLOYEE_MAP:
         return PHONE_TO_EMPLOYEE_MAP[last10]
+
+    m = re.search(r"(?<!\d)(?:91)?([6-9]\d{9})(?!\d)", raw)
+    if m and m.group(1) in PHONE_TO_EMPLOYEE_MAP and len(raw) <= 20:
+        return PHONE_TO_EMPLOYEE_MAP[m.group(1)]
+
     return raw
 
 
@@ -86,10 +92,7 @@ def _ensure_default_employees_csv(emp_path: str) -> None:
     if folder:
         os.makedirs(folder, exist_ok=True)
     default_df = pd.DataFrame(
-        [
-            {"Employee": name, "Phone": phone}
-            for phone, name in PHONE_TO_EMPLOYEE_MAP.items()
-        ]
+        [{"Employee": name, "Phone": phone} for phone, name in PHONE_TO_EMPLOYEE_MAP.items()]
     )
     default_df.to_csv(emp_path, index=False)
 
@@ -301,13 +304,7 @@ def _parse_time_to_minutes(time_val) -> int | None:
     if not s or s == "—":
         return None
     s = s.replace("\u202f", " ").replace("\xa0", " ").strip()
-    formats = [
-        "%I:%M:%S %p",
-        "%I:%M %p",
-        "%H:%M:%S",
-        "%H:%M",
-    ]
-    for fmt in formats:
+    for fmt in ("%I:%M:%S %p", "%I:%M %p", "%H:%M:%S", "%H:%M"):
         try:
             dt = datetime.strptime(s.upper(), fmt)
             return dt.hour * 60 + dt.minute
@@ -517,7 +514,11 @@ def _load_parsed_attendance_cached(zip_path: str, zip_mtime_ns: int, zip_size: i
     chat_df = _apply_phone_name_mapping(chat_df)
 
     sig = inspect.signature(rules.apply_attendance_rules)
-    df = rules.apply_attendance_rules(chat_df, workspace_dir=workspace_dir) if "workspace_dir" in sig.parameters else rules.apply_attendance_rules(chat_df)
+    df = (
+        rules.apply_attendance_rules(chat_df, workspace_dir=workspace_dir)
+        if "workspace_dir" in sig.parameters
+        else rules.apply_attendance_rules(chat_df)
+    )
     df = _apply_phone_name_mapping(df)
     return df, ""
 
@@ -571,10 +572,11 @@ def _render_requests_html_table(rows: list[dict], kind: str = "att") -> None:
                 f"<tr><td>#{i}</td><td><b>{emp}</b></td><td>{requester}</td><td>{ltype}</td><td>{rng}</td>"
                 f"<td>{reason}</td><td>{proof}</td><td>{_pill_html(status_val, kind_pill)}</td><td>{action_by}</td></tr>"
             )
-    if kind == "att":
-        headers = "<th>#</th><th>Employee</th><th>Raised By</th><th>Date</th><th>Reason</th><th>Attachment</th><th>Status</th><th>Action By</th>"
-    else:
-        headers = "<th>#</th><th>Employee</th><th>Raised By</th><th>Type</th><th>Dates</th><th>Reason</th><th>Attachment</th><th>Status</th><th>Action By</th>"
+    headers = (
+        "<th>#</th><th>Employee</th><th>Raised By</th><th>Date</th><th>Reason</th><th>Attachment</th><th>Status</th><th>Action By</th>"
+        if kind == "att"
+        else "<th>#</th><th>Employee</th><th>Raised By</th><th>Type</th><th>Dates</th><th>Reason</th><th>Attachment</th><th>Status</th><th>Action By</th>"
+    )
     st.markdown(
         f"<div style='overflow-x:auto;'><table class='tn-table'><thead><tr>{headers}</tr></thead><tbody>{''.join(html_rows)}</tbody></table></div>",
         unsafe_allow_html=True,
@@ -802,7 +804,6 @@ st.markdown(
         background: #0F2942 !important; color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important;
         border: none !important; border-radius: 8px !important; font-weight: 600 !important;
     }
-    /* v14-summary-media-sync */
 </style>
 """,
     unsafe_allow_html=True,
@@ -1046,20 +1047,9 @@ with main_col:
                     reviewer_val = str(r.get("Reviewed By", "") or "—")
                     has_media = bool(r.get("Has Media", False)) if "Has Media" in r else False
 
-                    if punct_val == "Late":
-                        punct_pill = _pill_html("Late", "warn")
-                    elif punct_val == "On time":
-                        punct_pill = _pill_html("On time", "ok")
-                    else:
-                        punct_pill = _pill_html("Unknown", "info")
-
+                    punct_pill = _pill_html("Late", "warn") if punct_val == "Late" else (_pill_html("On time", "ok") if punct_val == "On time" else _pill_html("Unknown", "info"))
                     ev_pill = _pill_html("Verified", "ok") if has_media else _pill_html("Missing", "bad")
-                    if st_val == "Pending review":
-                        rev_pill = _pill_html("Pending review", "info")
-                    elif st_val in ("Reviewed", "Approved Leave", "Half Day"):
-                        rev_pill = _pill_html(st_val, "ok")
-                    else:
-                        rev_pill = _pill_html("Present", "ok")
+                    rev_pill = _pill_html("Pending review", "info") if st_val == "Pending review" else _pill_html(st_val if st_val in ("Reviewed", "Approved Leave", "Half Day") else "Present", "ok")
 
                     rows_html.append(
                         f"<tr><td><input type='checkbox'/></td><td><b>{emp}</b></td><td>{tm}</td>"
