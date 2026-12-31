@@ -69,6 +69,13 @@ NAME_ALIAS_TO_EMPLOYEE_MAP = {
     "abhishek": "Abhishek Satendra Singh",
 }
 
+_MAPPING_VERSION = hashlib.sha256(
+    json.dumps(
+        {"phone": PHONE_TO_EMPLOYEE_MAP, "alias": NAME_ALIAS_TO_EMPLOYEE_MAP},
+        sort_keys=True,
+    ).encode("utf-8")
+).hexdigest()[:12]
+
 EMPLOYEE_ID_MAP = {
     "shivam pandey": "TN001",
     "vishal kunthe": "TN003",
@@ -131,20 +138,21 @@ def _resolve_sender_display_name(sender_val) -> str:
     if not raw:
         return raw
 
-    last10 = _extract_last10_phone(raw)
-    alpha_chars = re.sub(r"[A-Za-z]", "", raw)
-    if last10 and not alpha_chars and last10 in PHONE_TO_EMPLOYEE_MAP:
+    raw_clean = re.sub(r"[\u200e\u200f\u202a-\u202e\u202f\xa0]", "", raw).strip()
+
+    last10 = _extract_last10_phone(raw_clean)
+    if last10 in PHONE_TO_EMPLOYEE_MAP:
         return PHONE_TO_EMPLOYEE_MAP[last10]
 
-    m = re.search(r"(?<!\d)(?:91)?([6-9]\d{9})(?!\d)", raw)
-    if m and m.group(1) in PHONE_TO_EMPLOYEE_MAP and len(raw) <= 20:
+    m = re.search(r"(?<!\d)(?:91)?([6-9]\d{9})(?!\d)", raw_clean)
+    if m and m.group(1) in PHONE_TO_EMPLOYEE_MAP:
         return PHONE_TO_EMPLOYEE_MAP[m.group(1)]
 
-    norm = re.sub(r"\s+", " ", raw).strip().lower()
+    norm = re.sub(r"\s+", " ", raw_clean).strip().lower()
     if norm in NAME_ALIAS_TO_EMPLOYEE_MAP:
         return NAME_ALIAS_TO_EMPLOYEE_MAP[norm]
 
-    return raw
+    return raw_clean
 
 
 def _apply_phone_name_mapping(df: pd.DataFrame) -> pd.DataFrame:
@@ -538,7 +546,6 @@ def _render_daily_register_section(df: pd.DataFrame, selected_month: str) -> Non
                 emp_set.add(emp)
                 lookup[(emp, d_obj)] = code
 
-        # Ensure mapped employees from PHONE_TO_EMPLOYEE_MAP appear when data exists
         if not df.empty:
             for mapped_name in PHONE_TO_EMPLOYEE_MAP.values():
                 emp_set.add(mapped_name)
@@ -700,7 +707,14 @@ def _fallback_attendance_from_chat(chat_df: pd.DataFrame) -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner=False)
-def _load_parsed_attendance_cached(zip_path: str, zip_mtime_ns: int, zip_size: int, emp_mtime_ns: int, workspace_dir: str):
+def _load_parsed_attendance_cached(
+    zip_path: str,
+    zip_mtime_ns: int,
+    zip_size: int,
+    emp_mtime_ns: int,
+    workspace_dir: str,
+    mapping_version: str = _MAPPING_VERSION,
+):
     with zipfile.ZipFile(zip_path, "r") as z:
         all_files = [n for n in z.namelist() if not n.startswith("__MACOSX/") and not n.endswith("/")]
         txt_files = [n for n in all_files if n.lower().endswith(".txt")]
@@ -1189,7 +1203,12 @@ if uploaded_zip and os.path.exists(uploaded_zip):
     zip_stat = os.stat(uploaded_zip)
     emp_mtime_ns = os.stat(private_emp_path).st_mtime_ns if os.path.exists(private_emp_path) else 0
     raw_att_df, parse_err = _load_parsed_attendance_cached(
-        uploaded_zip, zip_stat.st_mtime_ns, zip_stat.st_size, emp_mtime_ns, data_workspace
+        uploaded_zip,
+        zip_stat.st_mtime_ns,
+        zip_stat.st_size,
+        emp_mtime_ns,
+        data_workspace,
+        _MAPPING_VERSION,
     )
     if parse_err:
         st.warning(parse_err)
@@ -1389,7 +1408,7 @@ with main_col:
         else:
             m_rows_html = []
             for _, mr in monthly_df.iterrows():
-                emp_n = str(mr["Employee"])
+                emp_n = _resolve_sender_display_name(str(mr["Employee"]))
                 w_days = int(mr["Total Working Days"])
                 p_cnt = int(mr["Present"])
                 l_cnt = int(mr["Late"])
