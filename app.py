@@ -6,6 +6,7 @@ import base64
 import hashlib
 import zipfile
 import inspect
+import calendar
 from datetime import date, datetime, timedelta
 import urllib.request
 import urllib.error
@@ -39,6 +40,7 @@ PHONE_TO_EMPLOYEE_MAP = {
     "9225184109": "Shivam Pandey",
     "9225184106": "Aditya Ojha",
     "7355056545": "Lav Kumar Pandey",
+    "9284206700": "Abhishek Satendra Singh",
 }
 
 NAME_ALIAS_TO_EMPLOYEE_MAP = {
@@ -62,7 +64,52 @@ NAME_ALIAS_TO_EMPLOYEE_MAP = {
     "lav pandey": "Lav Kumar Pandey",
     "lav": "Lav Kumar Pandey",
     "you": "Lav Kumar Pandey",
+    "abhishek satendra singh": "Abhishek Satendra Singh",
+    "abhishek singh": "Abhishek Satendra Singh",
+    "abhishek": "Abhishek Satendra Singh",
 }
+
+EMPLOYEE_ID_MAP = {
+    "shivam pandey": "TN001",
+    "vishal kunthe": "TN003",
+    "jayshri waghmare": "TN004",
+    "abhishek satendra singh": "TN007",
+    "afreen jahangir": "TN010",
+}
+
+DAILY_REGISTER_STATUS_TO_CODE = {
+    "Present": "P",
+    "Reviewed": "P",
+    "Late": "P",
+    "Half Day": "PL",
+    "Approved Leave": "AL",
+    "Weekly Off": "WO",
+    "Weekly off": "WO",
+    "Worked Off": "WOW",
+    "Worked off": "WOW",
+    "Annual Leave": "AL",
+    "Annual leave": "AL",
+    "Saved Off": "CO",
+    "Saved off": "CO",
+    "Unpaid": "LWP",
+    "Absent": "LWP",
+    "Holiday": "H",
+    "Other Paid Leave": "PL",
+    "Other paid leave": "PL",
+    "Pending review": "—",
+    "Pending Review": "—",
+}
+
+DAILY_REGISTER_LEGENDS = [
+    ("P", "Present"),
+    ("WO", "Weekly off"),
+    ("WOW", "Worked off"),
+    ("AL", "Annual leave"),
+    ("CO", "Saved off"),
+    ("LWP", "Unpaid"),
+    ("H", "Holiday"),
+    ("PL", "Other paid leave"),
+]
 
 SHIFT_CUTOFF_MINUTES = 9 * 60 + 30
 
@@ -449,6 +496,107 @@ def _build_monthly_percentage_df(df: pd.DataFrame, selected_month: str) -> tuple
 
     out = pd.DataFrame(rows).sort_values(["Attendance %", "Employee"], ascending=[False, True]).reset_index(drop=True)
     return out, working_days, "\n".join(wa_lines)
+
+
+def _render_daily_register_section(df: pd.DataFrame, selected_month: str) -> None:
+    try:
+        year_s, month_s = str(selected_month).split("-")
+        year, month = int(year_s), int(month_s)
+    except Exception:
+        today = date.today()
+        year, month = today.year, today.month
+
+    num_days = calendar.monthrange(year, month)[1]
+    days = [date(year, month, d) for d in range(1, num_days + 1)]
+
+    st.markdown("<div style='height:14px;'></div>", unsafe_allow_html=True)
+    with st.container(border=True):
+        hdr_l, hdr_r = st.columns([7.2, 2.8])
+        with hdr_l:
+            st.markdown(
+                f"**Daily register**  \n<span style='color:#64748B;font-size:12.5px;'>"
+                f"{'Daily attendance matrix for ' + calendar.month_name[month] + ' ' + str(year) if not df.empty else 'No software extract imported yet.'}"
+                f"</span>",
+                unsafe_allow_html=True,
+            )
+
+        lookup: dict[tuple[str, date], str] = {}
+        emp_set: set[str] = set()
+
+        if not df.empty and {"Employee", "Date"}.issubset(df.columns):
+            m_df = df[df["Date"].astype(str).str.startswith(f"{year:04d}-{month:02d}")].copy()
+            for _, row in m_df.iterrows():
+                emp = _resolve_sender_display_name(str(row.get("Employee", "")).strip())
+                if not emp:
+                    continue
+                try:
+                    d_obj = date.fromisoformat(str(row.get("Date", "")).strip())
+                except ValueError:
+                    continue
+                status_val = str(row.get("Status", "")).strip()
+                code = DAILY_REGISTER_STATUS_TO_CODE.get(status_val, "—")
+                emp_set.add(emp)
+                lookup[(emp, d_obj)] = code
+
+        # Ensure mapped employees from PHONE_TO_EMPLOYEE_MAP appear when data exists
+        if not df.empty:
+            for mapped_name in PHONE_TO_EMPLOYEE_MAP.values():
+                emp_set.add(mapped_name)
+
+        all_emps = sorted(emp_set)
+        with hdr_r:
+            selected_emp_filter = st.selectbox(
+                "Filter employees",
+                options=["All employees"] + all_emps,
+                index=0,
+                label_visibility="collapsed",
+                key=f"daily_register_emp_filter_{year}_{month}",
+            )
+
+        display_emps = all_emps if selected_emp_filter == "All employees" else [selected_emp_filter]
+
+        thead_cells = ['<th class="dr-emp-col">Employee</th>']
+        for d in days:
+            wk = d.strftime("%a")
+            wk_cls = "dr-wknd" if d.weekday() >= 5 else ""
+            thead_cells.append(
+                f'<th class="{wk_cls}"><div class="dr-day-num">{d.day}</div><div class="dr-day-wk">{wk}</div></th>'
+            )
+
+        tbody_rows = []
+        if not display_emps:
+            tbody_rows.append(
+                f'<tr><td class="dr-emp-col">No employees</td><td colspan="{num_days}" class="dr-empty-cell">—</td></tr>'
+            )
+        else:
+            for emp in display_emps:
+                emp_id = EMPLOYEE_ID_MAP.get(_normalize_emp_key(emp), "")
+                id_html = f'<div class="dr-emp-id">{emp_id}</div>' if emp_id else ""
+                cells = [f'<td class="dr-emp-col"><div class="dr-emp-name">{emp}</div>{id_html}</td>']
+                for d in days:
+                    code = lookup.get((emp, d), "—")
+                    wk_cls = "dr-wknd" if (d.weekday() >= 5 and code == "—") else ""
+                    code_cls = f"dr-code-{code}" if code != "—" else "dr-code-dash"
+                    cells.append(f'<td class="{wk_cls}"><span class="{code_cls}">{code}</span></td>')
+                tbody_rows.append(f"<tr>{''.join(cells)}</tr>")
+
+        legend_html = "".join(
+            f'<span class="dr-legend-item"><b>{code}</b> {label}</span>'
+            for code, label in DAILY_REGISTER_LEGENDS
+        )
+
+        st.markdown(
+            f"""
+            <div class="dr-wrap">
+              <table class="dr-table">
+                <thead><tr>{''.join(thead_cells)}</tr></thead>
+                <tbody>{''.join(tbody_rows)}</tbody>
+              </table>
+            </div>
+            <div class="dr-legend">{legend_html}</div>
+            """,
+            unsafe_allow_html=True,
+        )
 
 
 def _get_secret_or_env(key: str) -> str:
@@ -863,6 +1011,74 @@ st.markdown(
         white-space: pre-wrap; line-height: 1.55; margin-bottom: 12px;
     }
 
+    /* Second Dashboard: Daily Register Matrix */
+    .dr-wrap {
+        overflow-x: auto;
+        border: 1px solid #E2E8F0;
+        border-radius: 10px;
+        background: #FFFFFF;
+    }
+    table.dr-table {
+        width: 100%;
+        min-width: 1160px;
+        border-collapse: collapse;
+        font-size: 12px;
+    }
+    table.dr-table th, table.dr-table td {
+        border-bottom: 1px solid #F1F5F9;
+        border-right: 1px solid #F1F5F9;
+        padding: 8px 6px;
+        text-align: center;
+        white-space: nowrap;
+        color: #0F172A;
+    }
+    table.dr-table thead th {
+        background: #F8FAFC;
+        font-weight: 600;
+        position: sticky;
+        top: 0;
+        z-index: 2;
+    }
+    table.dr-table th.dr-emp-col, table.dr-table td.dr-emp-col {
+        position: sticky;
+        left: 0;
+        background: #FFFFFF;
+        text-align: left;
+        min-width: 210px;
+        padding: 10px 12px;
+        border-right: 1px solid #E2E8F0;
+        z-index: 3;
+    }
+    table.dr-table thead th.dr-emp-col {
+        background: #F8FAFC;
+        z-index: 4;
+    }
+    .dr-emp-name { font-weight: 600; font-size: 13px; color: #0F172A; line-height: 1.25; }
+    .dr-emp-id { font-size: 11px; color: #64748B; margin-top: 2px; }
+    .dr-day-num { font-size: 12px; font-weight: 700; color: #0F172A; }
+    .dr-day-wk { font-size: 10px; font-weight: 500; color: #64748B; }
+    .dr-wknd { background: #FAF9F6 !important; }
+    .dr-empty-cell { color: #94A3B8 !important; }
+    .dr-code-dash { color: #94A3B8; font-weight: 500; }
+    .dr-code-P { color: #15803D; font-weight: 700; }
+    .dr-code-WO { color: #64748B; font-weight: 600; }
+    .dr-code-WOW { color: #0284C7; font-weight: 700; }
+    .dr-code-AL { color: #7C3AED; font-weight: 700; }
+    .dr-code-CO { color: #0D9488; font-weight: 700; }
+    .dr-code-LWP { color: #DC2626; font-weight: 700; }
+    .dr-code-H { color: #D97706; font-weight: 700; }
+    .dr-code-PL { color: #2563EB; font-weight: 700; }
+    .dr-legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 16px;
+        margin-top: 12px;
+        padding: 4px 2px;
+        font-size: 12px;
+        color: #475569;
+    }
+    .dr-legend-item b { color: #0F172A; margin-right: 3px; }
+
     .stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"], .stFormSubmitButton > button {
         background: #0F2942 !important; color: #FFFFFF !important; -webkit-text-fill-color: #FFFFFF !important;
         border: none !important; border-radius: 8px !important; font-weight: 600 !important;
@@ -1207,6 +1423,9 @@ with main_col:
                 _render_copy_button(monthly_wa, label="Copy Monthly WhatsApp Summary", key_id="tnMonthlyCopyBtn")
             st.markdown("**Monthly WhatsApp Summary**")
             st.markdown(f"<div class='tn-summary-box'>{monthly_wa}</div>", unsafe_allow_html=True)
+
+    # Second Dashboard: Daily Register (added below without replacing the first dashboard)
+    _render_daily_register_section(attendance_df, selected_month)
 
     with st.container(border=True):
         st.markdown("**Attendance Review & Leave Requests**")
